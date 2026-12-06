@@ -1,16 +1,4 @@
-/**
- * Katalog item.
- *
- * Secara default katalog dibangkitkan secara programatik (resource, refined,
- * bag, cape, dan gear umum T2-T8 dengan enchant 0-4). Ini sudah cukup untuk
- * flipping harian tanpa perlu file eksternal.
- *
- * Untuk nama resmi ("Adept's Bag", dst.), jalankan: npm run items:sync
- * Script itu mengunduh items.json dari ao-bin-dumps dan menulis
- * lib/items/names.generated.json. Kalau file itu ada, nama resmi dipakai.
- */
-
-import { itemIconUrl } from "@/lib/constants"
+﻿import { itemIconUrl } from "@/lib/constants"
 
 export type ItemCategory =
   | "raw"
@@ -99,10 +87,8 @@ const FOOD: Array<[string, string]> = [
   ["MEAL_SANDWICH", "Sandwich"],
 ]
 
-/** Nama resmi dari ao-bin-dumps, kalau sudah di-sync. */
 let officialNames: Record<string, string> = {}
 try {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
   officialNames = require("./names.generated.json") as Record<string, string>
 } catch {
   officialNames = {}
@@ -115,7 +101,13 @@ function build(
   tier: number,
   enchant: number,
 ): CatalogItem {
-  const id = enchant > 0 ? `T${tier}_${base}@${enchant}` : `T${tier}_${base}`
+  const isResource = category === "raw" || category === "refined"
+  const id =
+    enchant > 0
+      ? isResource
+        ? `T${tier}_${base}_LEVEL${enchant}@${enchant}`
+        : `T${tier}_${base}@${enchant}`
+      : `T${tier}_${base}`
   const tierName = TIER_NAME[tier] ?? `T${tier}`
   const suffix = enchant > 0 ? `.${enchant}` : ""
   return {
@@ -169,13 +161,12 @@ export function itemIndex(): Map<string, CatalogItem> {
   return cachedIndex
 }
 
-/** Nama tampil untuk sebuah item id; fallback ke id mentah yang dirapikan. */
 export function itemName(id: string): string {
   const found = itemIndex().get(id)
   if (found) return found.name
   if (officialNames[id]) return officialNames[id]
 
-  const match = /^T(\d)_(.+?)(?:@(\d))?$/.exec(id)
+  const match = /^T(\d)_(.+?)(?:_LEVEL\d)?(?:@(\d))?$/.exec(id)
   if (!match) return id
   const tier = Number(match[1])
   const pretty = match[2].replace(/_/g, " ").toLowerCase()
@@ -215,7 +206,6 @@ function idsOf(
     .map((i) => i.id)
 }
 
-/** Preset strategi siap pakai untuk tombol cepat di UI. */
 export const PRESETS: Record<
   string,
   { label: string; description: string; items: () => string[] }

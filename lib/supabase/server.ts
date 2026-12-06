@@ -1,16 +1,9 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js"
 
-/**
- * Klien Supabase khusus sisi server.
- *
- * Memakai service role key sehingga MELEWATI Row Level Security.
- * Jangan pernah mengimpor file ini dari komponen client ("use client").
- *
- * Kalau environment variable belum diisi, fungsi mengembalikan null dan
- * aplikasi tetap jalan tanpa fitur riwayat/alert.
- */
+const SUPABASE_TIMEOUT_MS = 3_500
 
 let cached: SupabaseClient | null = null
+let healthCache: { status: "connected" | "unreachable"; checkedAt: number } | null = null
 
 function readEnv(): { url: string; key: string } | null {
   const url =
@@ -22,12 +15,27 @@ function readEnv(): { url: string; key: string } | null {
   return { url, key }
 }
 
-/** true kalau Supabase sudah dikonfigurasi. */
 export function hasSupabase(): boolean {
   return readEnv() !== null
 }
 
-/** Ambil klien Supabase, atau null kalau belum dikonfigurasi. */
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), SUPABASE_TIMEOUT_MS)
+
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: init?.signal ?? controller.signal,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function getServiceSupabase(): SupabaseClient | null {
   if (cached) return cached
 
@@ -41,8 +49,35 @@ export function getServiceSupabase(): SupabaseClient | null {
     },
     global: {
       headers: { "x-application-name": "albion-flip-v2" },
+      fetch: fetchWithTimeout,
     },
   })
 
   return cached
+}
+
+/**
+ * Cek status aktual Supabase (mendeteksi apakah instance free tier sedang paused)
+ * dengan hasil di-cache selama 60 detik agar ringan.
+ */
+export async function probeSupabaseStatus(): Promise<
+  "connected" | "unreachable" | "unconfigured"
+> {
+  const supabase = getServiceSupabase()
+  if (!supabase) return "unconfigured"
+
+  const now = Date.now()
+  if (healthCache && now - healthCache.checkedAt < 60_000) {
+    return healthCache.status
+  }
+
+  try {
+    const { error } = await supabase.from("opportunities").select("id").limit(1)
+    const status = error ? "unreachable" : "connected"
+    healthCache = { status, checkedAt: now }
+    return status
+  } catch {
+    healthCache = { status: "unreachable", checkedAt: now }
+    return "unreachable"
+  }
 }

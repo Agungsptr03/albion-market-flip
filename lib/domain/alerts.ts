@@ -2,11 +2,9 @@ import type { Opportunity } from "@/lib/domain/arbitrage"
 import type { TrendSignal } from "@/lib/domain/momentum"
 import { itemName } from "@/lib/items/catalog"
 import { full, pct } from "@/lib/format"
+import { validateWebhookUrl } from "@/lib/security"
 
-/**
- * Pengiriman notifikasi ke Discord / Telegram / webhook generik.
- * Dipanggil dari /api/cron/alerts.
- */
+const WEBHOOK_TIMEOUT_MS = 5_000
 
 export type AlertRow = {
   id: number
@@ -40,7 +38,6 @@ export function matchOpportunities(
     if (o.net_after_transport < alert.min_profit) return false
     if (o.margin_pct < alert.min_margin_pct) return false
     if (alert.min_daily_volume > 0 && o.daily_volume < alert.min_daily_volume) return false
-    // Jangan kirim sinyal yang datanya sendiri meragukan.
     if (o.flags.includes("margin-tidak-wajar")) return false
     return true
   })
@@ -102,44 +99,58 @@ export function buildTrendPayload(
   }
 }
 
-/** Kirim ke webhook. Telegram memakai format teks biasa. */
 export async function sendWebhook(
   alert: AlertRow,
   payload: unknown,
   plainText: string,
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
-  const url = alert.webhook_url ?? process.env.DISCORD_WEBHOOK_URL ?? null
-  if (!url) return { ok: false, error: "webhook_url kosong" }
+  const rawUrl = alert.webhook_url ?? process.env.DISCORD_WEBHOOK_URL ?? null
+  if (!rawUrl) return { ok: false, error: "webhook_url kosong" }
+
+  const valid = validateWebhookUrl(rawUrl)
+  if (!valid.ok) return { ok: false, error: valid.error }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS)
 
   try {
     let body: string
     if (alert.channel === "telegram") {
       const chatId = process.env.TELEGRAM_CHAT_ID
+      if (!chatId) return { ok: false, error: "TELEGRAM_CHAT_ID belum diatur" }
       body = JSON.stringify({
         chat_id: chatId,
         text: plainText.slice(0, 4000),
-        parse_mode: "Markdown",
       })
     } else {
       body = JSON.stringify(payload)
     }
 
-    const res = await fetch(url, {
+    const res = await fetch(valid.url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
+      signal: controller.signal,
     })
 
-    if (!res.ok) return { ok: false, status: res.status, error: await res.text() }
+    if (!res.ok) {
+      const errText = (await res.text()).slice(0, 200)
+      return { ok: false, status: res.status, error: errText || `HTTP ${res.status}` }
+    }
     return { ok: true, status: res.status }
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "gagal kirim" }
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message.slice(0, 200) : "gagal kirim",
+    }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
 export function plainTextSummary(alert: AlertRow, matches: Opportunity[]): string {
   return (
-    `*${alert.label}* - ${matches.length} peluang\n\n` +
+    `${alert.label} - ${matches.length} peluang\n\n` +
     matches.slice(0, 5).map(opportunityLine).join("\n\n")
   )
 }

@@ -1,22 +1,26 @@
 import { NextResponse } from "next/server"
-import { CITIES, STARTER_ITEMS } from "@/lib/constants"
+import { STARTER_ITEMS } from "@/lib/constants"
 import { fetchHistory, fetchHourlyHistory, newStats } from "@/lib/albion/client"
 import { analyzeTrends, findDips } from "@/lib/domain/momentum"
+import { checkRateLimitIp } from "@/lib/security"
 import * as v from "@/lib/validate"
 
 export const dynamic = "force-dynamic"
 export const revalidate = 0
 export const maxDuration = 60
 
-/**
- * GET /api/trending
- * Mengembalikan item yang sedang "booming/hype", plus item yang harganya anjlok
- * (kandidat borong murah).
- *
- * scale=24 -> tren harian (default), scale=1 -> momentum per jam.
- */
 export async function GET(request: Request) {
+  const rate = checkRateLimitIp(request, "trending", 30)
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { ok: false, error: `Terlalu banyak permintaan. Coba lagi dalam ${rate.retryAfterSec} detik.` },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } },
+    )
+  }
+
   const { searchParams } = new URL(request.url)
+  const forceSnapshot =
+    searchParams.get("mode") === "snapshot" || v.bool(searchParams.get("demo"))
 
   const region = v.region(searchParams.get("region"))
   const items = v.itemList(searchParams.get("items"), STARTER_ITEMS)
@@ -31,34 +35,57 @@ export async function GET(request: Request) {
   const stats = newStats()
 
   try {
-    const rows =
+    const historyData =
       scale === 1
-        ? await fetchHourlyHistory(items, cities, region, days, stats)
-        : (await fetchHistory(items, cities, qualities, region, days, stats)).rows
+        ? await fetchHourlyHistory(items, cities, region, days, stats, {
+            forceSnapshot,
+            allowSnapshotFallback: true,
+          })
+        : await fetchHistory(items, cities, qualities, region, days, stats, {
+            forceSnapshot,
+            allowSnapshotFallback: true,
+          })
 
-    const signals = analyzeTrends(rows, {
+    const signals = analyzeTrends(historyData.rows, {
       minAvgVolume,
       minAbsChangePct: minChange,
     })
 
-    return NextResponse.json({
-      ok: true,
-      region,
-      scale_hours: scale,
-      window_days: days,
-      updated_at: new Date().toISOString(),
-      diagnostics: {
-        requests: stats.requests,
-        cache_hits: stats.cacheHits,
-        retries: stats.retries,
-        duration_ms: stats.durationMs,
+    return NextResponse.json(
+      {
+        ok: true,
+        region,
+        data_source: historyData.source,
+        fallback_reason: historyData.fallbackReason,
+        scale_hours: scale,
+        window_days: days,
+        updated_at: new Date().toISOString(),
+        diagnostics: {
+          requests: stats.requests,
+          cache_hits: stats.cacheHits,
+          retries: stats.retries,
+          duration_ms: stats.durationMs,
+        },
+        hype: signals
+          .filter(
+            (s) =>
+              s.hype_score > 0 &&
+              s.price_change_pct > 0 &&
+              s.verdict !== "normal" &&
+              s.verdict !== "anjlok",
+          )
+          .slice(0, limit),
+        dips: findDips(signals, Math.min(limit, 30)),
+        warnings: signals
+          .filter((s) => s.verdict === "pump-tanpa-volume")
+          .slice(0, 20),
       },
-      hype: signals.filter((s) => s.hype_score > 0).slice(0, limit),
-      dips: findDips(signals, Math.min(limit, 30)),
-      warnings: signals
-        .filter((s) => s.verdict === "pump-tanpa-volume")
-        .slice(0, 20),
-    })
+      {
+        headers: {
+          "Cache-Control": "public, s-maxage=45, stale-while-revalidate=120",
+        },
+      },
+    )
   } catch (error) {
     const message = error instanceof Error ? error.message : "Gagal mengambil tren"
     return NextResponse.json({ ok: false, error: message }, { status: 500 })

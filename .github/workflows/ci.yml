@@ -1,37 +1,35 @@
-name: CI
+name: CI Quality Gate
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 jobs:
-  quality:
-    name: Typecheck / Lint / Test / Build
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
-          cache: "npm"
+          node-version: 20
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck
+      - name: TypeScript check
         run: npm run typecheck
 
-      - name: Lint
+      - name: Lint check
         run: npm run lint
 
-      - name: Test
+      - name: Unit tests
         run: npm run test
 
-      - name: Build
+      - name: Production build
         run: npm run build

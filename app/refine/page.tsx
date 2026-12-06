@@ -3,8 +3,20 @@
 import { useCallback, useEffect, useState } from "react"
 import { CITIES, ENCHANT_LEVELS } from "@/lib/constants"
 import { itemName } from "@/lib/items/catalog"
-import { full, money, pct, timeAgo } from "@/lib/format"
-import { Empty, ErrorBanner, Field, ItemIcon, SummaryCard, Toggle } from "../components/ui"
+import { full, money, pct } from "@/lib/format"
+import { usePreferences } from "../context/PreferencesContext"
+import {
+  CopyButton,
+  Drawer,
+  Empty,
+  ErrorBanner,
+  FallbackNotice,
+  Field,
+  ItemIcon,
+  MetricStrip,
+  PageHeader,
+  Toggle,
+} from "../components/ui"
 
 type RefineRow = {
   tier: number
@@ -33,44 +45,64 @@ type RefineRow = {
   recommended_city: string
 }
 
-const LINE_LABEL: Record<string, string> = {
-  metalbar: "Metal Bar (Thetford)",
-  planks: "Planks (Fort Sterling)",
-  leather: "Leather (Martlock)",
-  cloth: "Cloth (Lymhurst)",
-  stoneblock: "Stone Block (Bridgewatch)",
+const ALL_LINES = ["metalbar", "planks", "leather", "cloth", "stoneblock"] as const
+
+const LINE_TABS: ReadonlyArray<{ key: string; label: string }> = [
+  { key: "all", label: "Semua" },
+  { key: "metalbar", label: "Metal Bar" },
+  { key: "planks", label: "Planks" },
+  { key: "leather", label: "Leather" },
+  { key: "cloth", label: "Cloth" },
+  { key: "stoneblock", label: "Stone" },
+]
+
+const TIER_PRESETS: Record<string, number[]> = {
+  "4-8": [4, 5, 6, 7, 8],
+  "2-8": [2, 3, 4, 5, 6, 7, 8],
+  "4": [4],
+  "5": [5],
+  "6": [6],
+  "7": [7],
+  "8": [8],
 }
 
 export default function RefinePage() {
-  const [lines, setLines] = useState<string[]>(["metalbar", "planks", "leather", "cloth"])
-  const [tiers, setTiers] = useState<number[]>([4, 5, 6, 7, 8])
+  const { region, demoMode } = usePreferences()
+
+  const [lineKey, setLineKey] = useState<string>("all")
+  const [tierKey, setTierKey] = useState<string>("4-8")
+  const [enchant, setEnchant] = useState(0)
+  const [qty, setQty] = useState(200)
   const [premium, setPremium] = useState(true)
   const [focus, setFocus] = useState(false)
   const [bonusCity, setBonusCity] = useState(true)
+  const [instant, setInstant] = useState(false)
+  const [onlyProfitable, setOnlyProfitable] = useState(true)
+  const [filterOpen, setFilterOpen] = useState(false)
+
   const [customRrr, setCustomRrr] = useState("")
   const [stationFee, setStationFee] = useState(0)
-  const [qty, setQty] = useState(100)
-  const [instant, setInstant] = useState(false)
   const [focusPerCraft, setFocusPerCraft] = useState(0)
-  const [onlyProfitable, setOnlyProfitable] = useState(true)
-  // ENCHANT 0-4 (in-game). Refining enchant memakai raw enchant setingkat.
-  const [enchant, setEnchant] = useState(0)
 
   const [rows, setRows] = useState<RefineRow[]>([])
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
-  const [note, setNote] = useState<string>("")
 
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
+      const activeLines = lineKey === "all" ? [...ALL_LINES] : [lineKey]
+      const activeTiers = TIER_PRESETS[tierKey] ?? [4, 5, 6, 7, 8]
+
       const qs = new URLSearchParams({
-        region: "east",
+        region,
+        demo: demoMode ? "1" : "0",
         cities: CITIES.join(","),
-        lines: lines.join(","),
-        tiers: tiers.join(","),
+        lines: activeLines.join(","),
+        tiers: activeTiers.join(","),
         premium: premium ? "1" : "0",
         focus: focus ? "1" : "0",
         bonusCity: bonusCity ? "1" : "0",
@@ -80,136 +112,353 @@ export default function RefinePage() {
         focusPerCraft: String(focusPerCraft),
         enchant: String(enchant),
       })
-      if (customRrr) qs.set("rrr", customRrr)
+      if (customRrr.trim()) qs.set("rrr", customRrr.trim())
 
       const res = await fetch(`/api/refine?${qs}`, { cache: "no-store" })
       const json = await res.json()
-      if (!json.ok) throw new Error(json.error ?? "Gagal menghitung")
+      if (!json.ok) throw new Error(json.error ?? "Gagal menghitung refining")
       setRows(json.results as RefineRow[])
+      setFallbackReason((json.fallback_reason as string | null) ?? null)
       setUpdatedAt(json.updated_at as string)
-      setNote(json.assumptions?.note ?? "")
     } catch (e) {
       setError(e instanceof Error ? e.message : "Terjadi kesalahan")
     } finally {
       setLoading(false)
     }
-  }, [lines, tiers, premium, focus, bonusCity, stationFee, qty, instant, focusPerCraft, customRrr, enchant])
+  }, [
+    region,
+    demoMode,
+    lineKey,
+    tierKey,
+    premium,
+    focus,
+    bonusCity,
+    stationFee,
+    qty,
+    instant,
+    focusPerCraft,
+    customRrr,
+    enchant,
+  ])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const toggleLine = (line: string) =>
-    setLines((prev) => (prev.includes(line) ? prev.filter((l) => l !== line) : [...prev, line]))
-
-  const toggleTier = (tier: number) =>
-    setTiers((prev) => (prev.includes(tier) ? prev.filter((t) => t !== tier) : [...prev, tier]))
-
   const visible = onlyProfitable ? rows.filter((r) => r.profit_per_craft > 0) : rows
   const best = visible[0]
 
   return (
-    <main className="mx-auto max-w-[1400px] px-4 py-6">
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Kalkulator Refining</h1>
-          <p className="text-sm text-neutral-400">
-            Harga raw termurah lintas kota vs harga refined tertinggi, setelah return rate dan pajak.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <span className="text-xs text-neutral-500">{timeAgo(updatedAt)}</span>
-          <button onClick={() => void load()} disabled={loading} className="btn-primary">
-            {loading ? "Menghitung..." : "Hitung ulang"}
-          </button>
-        </div>
-      </header>
+    <main className="mx-auto max-w-[1320px] px-4 pt-7 pb-10">
+      <PageHeader
+        title="Kalkulator Refining"
+        subtitle="Bahan mentah termurah lintas kota dibandingkan harga olahan setelah Resource Return Rate dan pajak."
+        updatedAt={updatedAt}
+        loading={loading}
+        onRefresh={() => void load()}
+        actionLabel="Hitung ulang"
+      />
 
+      <FallbackNotice reason={fallbackReason} />
       {error ? <ErrorBanner message={error} /> : null}
 
-      <section className="mb-6 grid gap-3 sm:grid-cols-3">
-        <SummaryCard label="Resep menguntungkan" value={String(visible.length)} hint={`dari ${rows.length} kombinasi`} />
-        <SummaryCard
-          label="Terbaik"
-          value={best ? itemName(best.refined_item) : "-"}
-          tone="good"
-          hint={best ? `${full(best.profit_per_craft)}/craft - margin ${pct(best.margin_pct)}` : "belum ada"}
-        />
-        <SummaryCard
-          label="Total profit"
-          value={best ? money(best.total_profit) : "-"}
-          hint={best ? `modal ${money(best.total_capital_needed)} untuk ${full(qty)} craft` : ""}
-        />
-      </section>
+      <MetricStrip
+        items={[
+          {
+            label: "Resep positif",
+            value: String(visible.length),
+            sub: `dari ${rows.length} kombinasi`,
+          },
+          {
+            label: "Margin terbaik",
+            value: best ? itemName(best.refined_item) : "-",
+            sub: best ? `+${full(best.profit_per_craft)}/craft (${pct(best.margin_pct)})` : "belum ada",
+            mono: false,
+          },
+          {
+            label: `Estimasi (${full(qty)}x craft)`,
+            value: best ? money(best.total_profit) : "-",
+            sub: best ? `modal bahan ${money(best.total_capital_needed)}` : "setelah RRR",
+            tone: best ? "positive" : "default",
+          },
+        ]}
+      />
 
-      <div className="grid gap-6 lg:grid-cols-[300px_1fr]">
-        <aside className="card h-fit lg:sticky lg:top-16">
-          <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-400">Jalur</h2>
-          <div className="mb-4 flex flex-wrap gap-1.5">
-            {Object.entries(LINE_LABEL).map(([key, label]) => (
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="segmented overflow-x-auto">
+            {LINE_TABS.map((t) => (
               <button
-                key={key}
-                onClick={() => toggleLine(key)}
-                className={`chip border px-2 py-1 ${
-                  lines.includes(key)
-                    ? "border-amber-500 bg-amber-500/10 text-amber-400"
-                    : "border-neutral-700 text-neutral-500"
+                key={t.key}
+                type="button"
+                onClick={() => setLineKey(t.key)}
+                className={`segmented-item whitespace-nowrap${
+                  lineKey === t.key ? " active" : ""
                 }`}
               >
-                {label}
+                {t.label}
               </button>
             ))}
           </div>
 
-          <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-400">Tier</h2>
-          <div className="mb-4 flex flex-wrap gap-1.5">
-            {[2, 3, 4, 5, 6, 7, 8].map((tier) => (
-              <button
-                key={tier}
-                onClick={() => toggleTier(tier)}
-                className={`chip border px-2.5 py-1 ${
-                  tiers.includes(tier)
-                    ? "border-amber-500 bg-amber-500/10 text-amber-400"
-                    : "border-neutral-700 text-neutral-500"
-                }`}
-              >
-                T{tier}
-              </button>
-            ))}
-          </div>
+          <select
+            aria-label="Pilih rentang tier"
+            value={tierKey}
+            onChange={(e) => setTierKey(e.target.value)}
+            className="select-clean"
+          >
+            <option value="4-8">Tier T4 - T8</option>
+            <option value="2-8">Semua T2 - T8</option>
+            <option value="4">Hanya T4</option>
+            <option value="5">Hanya T5</option>
+            <option value="6">Hanya T6</option>
+            <option value="7">Hanya T7</option>
+            <option value="8">Hanya T8</option>
+          </select>
 
-          <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-400">
-            Enchantment
-          </h2>
-          <div className="mb-1 flex flex-wrap gap-1.5">
+          <select
+            aria-label="Pilih tingkat enchantment"
+            value={enchant}
+            onChange={(e) => setEnchant(Number(e.target.value))}
+            className="select-clean"
+          >
             {ENCHANT_LEVELS.map((e) => (
-              <button
-                key={e.value}
-                onClick={() => setEnchant(e.value)}
-                className={`chip border px-2.5 py-1 ${
-                  enchant === e.value
-                    ? "border-sky-500 bg-sky-500/10 text-sky-400"
-                    : "border-neutral-700 text-neutral-500"
-                }`}
-              >
-                {e.label}
-              </button>
+              <option key={e.value} value={e.value}>
+                Enchant {e.short}
+              </option>
             ))}
-          </div>
-          <p className="mb-4 text-[11px] text-neutral-600">
-            Notasi in-game 0-4. Enchant berbeda dengan quality; refining memakai raw
-            material dengan tingkat enchant yang sama.
-          </p>
+          </select>
+        </div>
 
-          <Toggle label="Punya Premium (pajak 4%)" checked={premium} onChange={setPremium} />
-          <Toggle label="Pakai Focus" checked={focus} onChange={setFocus} />
-          <Toggle label="Refine di kota bonus" checked={bonusCity} onChange={setBonusCity} />
-          <Toggle label="Jual instan ke buy order" checked={instant} onChange={setInstant} />
-          <Toggle label="Hanya yang untung" checked={onlyProfitable} onChange={setOnlyProfitable} />
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setBonusCity((v) => !v)}
+            className={`btn-ghost ${bonusCity ? "border-white/25 bg-[#14171F]" : "text-[#8F96A3]"}`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                bonusCity ? "bg-[#34D399]" : "bg-[#5E6573]"
+              }`}
+            />
+            <span>Kota Bonus</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFocus((v) => !v)}
+            className={`btn-ghost ${focus ? "border-white/25 bg-[#14171F]" : "text-[#8F96A3]"}`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                focus ? "bg-[#34D399]" : "bg-[#5E6573]"
+              }`}
+            />
+            <span>Focus</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFilterOpen(true)}
+            className="btn-ghost"
+          >
+            Parameter
+          </button>
+        </div>
+      </div>
+
+      {visible.length === 0 && !loading ? (
+        <Empty text="Tidak ada resep positif pada parameter ini. Aktifkan Kota Bonus, Focus, atau ubah Parameter." />
+      ) : (
+        <>
+          <div className="surface-panel hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className="th">Hasil Olahan</th>
+                  <th className="th">Resep Bahan</th>
+                  <th className="th text-right">Beli Bahan</th>
+                  <th className="th text-right">Harga Jual</th>
+                  <th className="th text-right">Profit / Craft</th>
+                  <th className="th text-right">Total ({full(qty)}x)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {visible.map((r, i) => {
+                  const outName = itemName(r.refined_item)
+                  return (
+                    <tr
+                      key={`${r.refined_item}-${i}`}
+                      className="group transition hover:bg-white/[0.025]"
+                    >
+                      <td className="td">
+                        <div className="flex items-center gap-3">
+                          <ItemIcon id={r.refined_item} size={28} />
+                          <div>
+                            <div className="flex items-center gap-1.5 font-medium text-[#EDEDEF]">
+                              <span>{outName}</span>
+                              <CopyButton text={outName} />
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                              Bonus {r.recommended_city} · RRR {(r.return_rate * 100).toFixed(1)}%
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="td text-xs text-[#8F96A3]">
+                        <div>
+                          {r.raw_needed}x {itemName(r.raw_item)}
+                        </div>
+                        {r.lower_refined_needed > 0 && r.lower_item ? (
+                          <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                            + 1x {itemName(r.lower_item)}
+                          </div>
+                        ) : null}
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div className="text-[#EDEDEF]">{full(r.effective_material_cost)}</div>
+                        <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                          raw {full(r.raw_price)} · {r.raw_city}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div className="text-[#EDEDEF]">{full(r.refined_price)}</div>
+                        <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                          {r.refined_city}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div
+                          className={`font-medium ${
+                            r.profit_per_craft >= 0 ? "text-[#34D399]" : "text-[#F87171]"
+                          }`}
+                        >
+                          {r.profit_per_craft >= 0 ? "+" : ""}
+                          {full(r.profit_per_craft)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                          {pct(r.margin_pct)}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div className="font-semibold text-[#EDEDEF]">
+                          {money(r.total_profit)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                          batas raw {full(r.max_raw_price)}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="grid gap-2.5 md:hidden">
+            {visible.map((r, i) => {
+              const outName = itemName(r.refined_item)
+              return (
+                <div key={`${r.refined_item}-${i}`} className="surface-panel p-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ItemIcon id={r.refined_item} size={32} />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-[#EDEDEF]">
+                          {outName}
+                        </div>
+                        <div className="text-xs text-[#8F96A3]">
+                          Bonus {r.recommended_city}
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      className={`shrink-0 text-right font-mono text-sm font-semibold tabular-nums ${
+                        r.profit_per_craft >= 0 ? "text-[#34D399]" : "text-[#F87171]"
+                      }`}
+                    >
+                      {r.profit_per_craft >= 0 ? "+" : ""}
+                      {full(r.profit_per_craft)}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-3 border-t border-white/[0.06] pt-2.5 text-xs">
+                    <div>
+                      <div className="text-[11px] text-[#5E6573]">Biaya efektif</div>
+                      <div className="font-mono tabular-nums text-[#EDEDEF]">
+                        {full(r.effective_material_cost)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#5E6573]">Jual</div>
+                      <div className="font-mono tabular-nums text-[#EDEDEF]">
+                        {full(r.refined_price)}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[11px] text-[#5E6573]">Total</div>
+                      <div className="font-mono font-medium tabular-nums text-[#EDEDEF]">
+                        {money(r.total_profit)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </>
+      )}
+
+      <p className="mt-3 text-[11px] text-[#5E6573]">
+        Angka batas raw adalah harga beli maksimum bahan mentah agar produksi impas. Black Market dan order lebih dari 24 jam dikecualikan otomatis.
+      </p>
+
+      <Drawer open={filterOpen} onClose={() => setFilterOpen(false)} title="Parameter Refining">
+        <div className="space-y-1">
+          <Field label={`Target produksi: ${full(qty)} craft`}>
+            <input
+              type="range"
+              min={10}
+              max={5000}
+              step={10}
+              value={qty}
+              onChange={(e) => setQty(Number(e.target.value))}
+              className="w-full accent-[#EDEDEF]"
+            />
+          </Field>
+
+          <Field label={`Station fee: ${stationFee} / 100 nutrition`}>
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              step={10}
+              value={stationFee}
+              onChange={(e) => setStationFee(Number(e.target.value))}
+              className="w-full accent-[#EDEDEF]"
+            />
+          </Field>
+
+          <Field label={`Focus per craft: ${focusPerCraft}`}>
+            <input
+              type="range"
+              min={0}
+              max={500}
+              step={5}
+              value={focusPerCraft}
+              onChange={(e) => setFocusPerCraft(Number(e.target.value))}
+              className="w-full accent-[#EDEDEF]"
+            />
+          </Field>
 
           <Field
-            label="Return rate manual (0-0.95)"
-            hint="kosongkan untuk memakai preset. WAJIB diverifikasi di game."
+            label="Return rate manual (opsional)"
+            hint="Kosongkan untuk memakai preset otomatis"
           >
             <input
               value={customRrr}
@@ -219,128 +468,15 @@ export default function RefinePage() {
             />
           </Field>
 
-          <Field label={`Station fee: ${stationFee} /100 nutrition`} hint="0 kalau pakai island sendiri">
-            <input
-              type="range"
-              min={0}
-              max={1000}
-              step={10}
-              value={stationFee}
-              onChange={(e) => setStationFee(Number(e.target.value))}
-              className="w-full accent-amber-500"
-            />
-          </Field>
-
-          <Field label={`Jumlah craft: ${full(qty)}`}>
-            <input
-              type="range"
-              min={1}
-              max={5000}
-              step={10}
-              value={qty}
-              onChange={(e) => setQty(Number(e.target.value))}
-              className="w-full accent-amber-500"
-            />
-          </Field>
-
-          <Field label={`Focus per craft: ${focusPerCraft}`} hint="untuk metrik profit per focus point">
-            <input
-              type="range"
-              min={0}
-              max={500}
-              step={5}
-              value={focusPerCraft}
-              onChange={(e) => setFocusPerCraft(Number(e.target.value))}
-              className="w-full accent-amber-500"
-            />
-          </Field>
-        </aside>
-
-        <section>
-          {note ? (
-            <div className="mb-4 rounded-xl border border-amber-900/60 bg-amber-950/20 px-4 py-3 text-xs text-amber-300">
-              {note}
-            </div>
-          ) : null}
-
-          {visible.length === 0 && !loading ? (
-            <Empty text="Tidak ada resep yang untung dengan pengaturan ini. Coba aktifkan Focus atau kota bonus." />
-          ) : (
-            <div className="overflow-x-auto rounded-2xl border border-neutral-800">
-              <table className="w-full border-collapse">
-                <thead>
-                  <tr>
-                    <th className="th">Hasil</th>
-                    <th className="th">Resep</th>
-                    <th className="th text-right">Raw</th>
-                    <th className="th text-right">Biaya efektif</th>
-                    <th className="th text-right">Jual</th>
-                    <th className="th text-right">Profit/craft</th>
-                    <th className="th text-right">Margin</th>
-                    <th className="th text-right">Total</th>
-                    <th className="th text-right">Per focus</th>
-                    <th className="th text-right">Harga raw maks</th>
-                    <th className="th text-right">RRR</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-800">
-                  {visible.map((r, i) => (
-                    <tr key={`${r.refined_item}-${i}`} className="bg-neutral-900/30 hover:bg-neutral-800/60">
-                      <td className="td">
-                        <div className="flex items-center gap-2">
-                          <ItemIcon id={r.refined_item} size={28} />
-                          <div>
-                            <div className="font-medium">{itemName(r.refined_item)}</div>
-                            <div className="text-[11px] text-neutral-500">
-                              refine di {r.recommended_city}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="td text-[11px] text-neutral-400">
-                        {r.raw_needed}x {itemName(r.raw_item)}
-                        {r.lower_refined_needed > 0 && r.lower_item ? (
-                          <>
-                            <br />+ 1x {itemName(r.lower_item)}
-                          </>
-                        ) : null}
-                      </td>
-                      <td className="td text-right">
-                        {full(r.raw_price)}
-                        <div className="text-[11px] text-neutral-600">{r.raw_city}</div>
-                      </td>
-                      <td className="td text-right text-neutral-300">{full(r.effective_material_cost)}</td>
-                      <td className="td text-right">
-                        {full(r.refined_price)}
-                        <div className="text-[11px] text-neutral-600">{r.refined_city}</div>
-                      </td>
-                      <td
-                        className={`td text-right font-medium ${
-                          r.profit_per_craft > 0 ? "text-emerald-400" : "text-red-400"
-                        }`}
-                      >
-                        {full(r.profit_per_craft)}
-                      </td>
-                      <td className="td text-right">{pct(r.margin_pct)}</td>
-                      <td className="td text-right font-semibold text-amber-400">{money(r.total_profit)}</td>
-                      <td className="td text-right text-neutral-400">
-                        {r.profit_per_focus != null ? full(r.profit_per_focus) : "-"}
-                      </td>
-                      <td className="td text-right text-sky-400">{full(r.max_raw_price)}</td>
-                      <td className="td text-right text-neutral-500">{(r.return_rate * 100).toFixed(1)}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <p className="mt-3 text-xs text-neutral-600">
-            Kolom <span className="text-sky-400">Harga raw maks</span> adalah harga tertinggi yang masih
-            untung. Pakai angka itu saat memasang buy order untuk raw material.
-          </p>
-        </section>
-      </div>
+          <Toggle label="Akun Premium (pajak 4%)" checked={premium} onChange={setPremium} />
+          <Toggle label="Jual instan ke Buy Order" checked={instant} onChange={setInstant} />
+          <Toggle
+            label="Hanya tampilkan resep positif"
+            checked={onlyProfitable}
+            onChange={setOnlyProfitable}
+          />
+        </div>
+      </Drawer>
     </main>
   )
 }

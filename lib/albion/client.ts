@@ -1,6 +1,9 @@
 import { AODP_LIMITS, API_HOSTS, CACHE_TTL, type Region } from "@/lib/constants"
 import { cache } from "@/lib/cache"
 import { aodpLimiter, mapWithConcurrency, sleep } from "@/lib/limiter"
+import { buildSnapshotHistory, buildSnapshotPrices } from "@/lib/albion/snapshot"
+
+export type DataSource = "live" | "supabase" | "snapshot"
 
 export type MarketRow = {
   item_id: string
@@ -35,6 +38,11 @@ export type FetchStats = {
   durationMs: number
 }
 
+export type FetchControl = {
+  forceSnapshot?: boolean
+  allowSnapshotFallback?: boolean
+}
+
 function chunk<T>(arr: T[], size: number): T[][] {
   const out: T[][] = []
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size))
@@ -51,10 +59,6 @@ class AodpError extends Error {
   }
 }
 
-/**
- * Fetch satu URL dengan rate limit, timeout, dan exponential backoff + jitter.
- * Menangani 429 dan 5xx; 4xx lain langsung dilempar (tidak perlu retry).
- */
 async function fetchJson<T>(url: string, stats: FetchStats): Promise<T> {
   let attempt = 0
 
@@ -67,7 +71,7 @@ async function fetchJson<T>(url: string, stats: FetchStats): Promise<T> {
       stats.requests++
       const res = await fetch(url, {
         headers: {
-          "User-Agent": "albion-flip-web/2.0 (+github)",
+          "User-Agent": "albion-flip-web/2.0 (+https://github.com/Agungsptr03/albion-market-flip)",
           Accept: "application/json",
         },
         cache: "no-store",
@@ -88,7 +92,7 @@ async function fetchJson<T>(url: string, stats: FetchStats): Promise<T> {
         status === 429 ||
         (status !== undefined && status >= 500) ||
         (error instanceof Error && error.name === "AbortError") ||
-        (error instanceof TypeError)
+        error instanceof TypeError
 
       if (!retryable || attempt >= AODP_LIMITS.maxRetries) {
         stats.failures++
@@ -97,8 +101,7 @@ async function fetchJson<T>(url: string, stats: FetchStats): Promise<T> {
 
       attempt++
       stats.retries++
-      const backoff =
-        AODP_LIMITS.baseBackoffMs * 2 ** (attempt - 1) + Math.random() * 400
+      const backoff = AODP_LIMITS.baseBackoffMs * 2 ** (attempt - 1) + Math.random() * 300
       await sleep(backoff)
     } finally {
       clearTimeout(timer)
@@ -111,20 +114,40 @@ export function newStats(): FetchStats {
   return { requests: 0, cacheHits: 0, retries: 0, failures: 0, durationMs: 0 }
 }
 
-/**
- * Harga pasar terkini. Perbedaan utama vs versi lama:
- * - request paralel dengan concurrency gate (bukan serial for-loop)
- * - cache per-chunk, jadi klik scan beruntun tidak membebani API
- * - kegagalan sebagian tidak membatalkan seluruh scan
- */
+function isEnvSnapshotForced(): boolean {
+  return process.env.FORCE_SNAPSHOT_MODE === "true" || process.env.FORCE_SNAPSHOT_MODE === "1"
+}
+
 export async function fetchPrices(
   items: string[],
   cities: string[],
   qualities: number[],
   region: Region,
   stats: FetchStats = newStats(),
-): Promise<{ rows: MarketRow[]; stats: FetchStats; partialErrors: string[] }> {
+  control: FetchControl = {},
+): Promise<{
+  rows: MarketRow[]
+  stats: FetchStats
+  partialErrors: string[]
+  source: DataSource
+  fallbackReason: string | null
+}> {
   const started = Date.now()
+  const forceSnapshot = Boolean(control.forceSnapshot) || isEnvSnapshotForced()
+  const allowFallback = control.allowSnapshotFallback ?? true
+
+  if (forceSnapshot) {
+    const rows = buildSnapshotPrices(items, cities, qualities, region)
+    stats.durationMs += Date.now() - started
+    return {
+      rows,
+      stats,
+      partialErrors: [],
+      source: "snapshot",
+      fallbackReason: "Mode demo snapshot diaktifkan",
+    }
+  }
+
   const host = API_HOSTS[region]
   const groups = chunk([...items].sort(), 40)
   const partialErrors: string[] = []
@@ -137,8 +160,7 @@ export async function fetchPrices(
     AODP_LIMITS.concurrency,
     async (group) => {
       const key = `prices:${region}:${group.join(",")}:${sortedCities}:${sortedQualities}`
-      const ttlLeft = cache.ttlLeft(key)
-      if (ttlLeft > 0) stats.cacheHits++
+      if (cache.ttlLeft(key) > 0) stats.cacheHits++
 
       try {
         return await cache.remember<MarketRow[]>(key, CACHE_TTL.prices, () => {
@@ -151,7 +173,7 @@ export async function fetchPrices(
         })
       } catch (error) {
         partialErrors.push(
-          `${group[0]}…${group[group.length - 1]}: ${
+          `${group[0]}..${group[group.length - 1]}: ${
             error instanceof Error ? error.message : "gagal"
           }`,
         )
@@ -160,14 +182,29 @@ export async function fetchPrices(
     },
   )
 
-  stats.durationMs = Date.now() - started
-  return { rows: batches.flat(), stats, partialErrors }
+  const liveRows = batches.flat()
+  stats.durationMs += Date.now() - started
+
+  if (liveRows.length === 0 && partialErrors.length > 0 && allowFallback) {
+    return {
+      rows: buildSnapshotPrices(items, cities, qualities, region),
+      stats,
+      partialErrors,
+      source: "snapshot",
+      fallbackReason:
+        "API publik AODP sedang lambat atau tidak merespons, menampilkan data snapshot cadangan",
+    }
+  }
+
+  return {
+    rows: liveRows,
+    stats,
+    partialErrors,
+    source: "live",
+    fallbackReason: null,
+  }
 }
 
-/**
- * Riwayat harga & volume harian. Dipakai untuk skor likuiditas dan
- * deteksi item hype. TTL cache lebih panjang karena data ini lambat berubah.
- */
 export async function fetchHistory(
   items: string[],
   cities: string[],
@@ -175,8 +212,30 @@ export async function fetchHistory(
   region: Region,
   days = 7,
   stats: FetchStats = newStats(),
-): Promise<{ rows: HistoryRow[]; stats: FetchStats; partialErrors: string[] }> {
+  control: FetchControl = {},
+): Promise<{
+  rows: HistoryRow[]
+  stats: FetchStats
+  partialErrors: string[]
+  source: DataSource
+  fallbackReason: string | null
+}> {
   const started = Date.now()
+  const forceSnapshot = Boolean(control.forceSnapshot) || isEnvSnapshotForced()
+  const allowFallback = control.allowSnapshotFallback ?? true
+
+  if (forceSnapshot) {
+    const rows = buildSnapshotHistory(items, cities, qualities, region, days, 24)
+    stats.durationMs += Date.now() - started
+    return {
+      rows,
+      stats,
+      partialErrors: [],
+      source: "snapshot",
+      fallbackReason: "Mode demo snapshot diaktifkan",
+    }
+  }
+
   const host = API_HOSTS[region]
   const groups = chunk([...items].sort(), 20)
   const partialErrors: string[] = []
@@ -212,28 +271,68 @@ export async function fetchHistory(
     },
   )
 
-  stats.durationMs = Date.now() - started
-  return { rows: batches.flat(), stats, partialErrors }
+  const liveRows = batches.flat()
+  stats.durationMs += Date.now() - started
+
+  if (liveRows.length === 0 && partialErrors.length > 0 && allowFallback) {
+    return {
+      rows: buildSnapshotHistory(items, cities, qualities, region, days, 24),
+      stats,
+      partialErrors,
+      source: "snapshot",
+      fallbackReason:
+        "API riwayat AODP sedang tidak merespons, menampilkan data snapshot cadangan",
+    }
+  }
+
+  return {
+    rows: liveRows,
+    stats,
+    partialErrors,
+    source: "live",
+    fallbackReason: null,
+  }
 }
 
-/** Riwayat per jam (time-scale=1) untuk momentum jangka pendek. */
 export async function fetchHourlyHistory(
   items: string[],
   cities: string[],
   region: Region,
   days = 2,
   stats: FetchStats = newStats(),
-): Promise<HistoryRow[]> {
+  control: FetchControl = {},
+): Promise<{
+  rows: HistoryRow[]
+  source: DataSource
+  fallbackReason: string | null
+}> {
+  const started = Date.now()
+  const forceSnapshot = Boolean(control.forceSnapshot) || isEnvSnapshotForced()
+  const allowFallback = control.allowSnapshotFallback ?? true
+
+  if (forceSnapshot) {
+    const rows = buildSnapshotHistory(items, cities, [1], region, days, 1)
+    stats.durationMs += Date.now() - started
+    return {
+      rows,
+      source: "snapshot",
+      fallbackReason: "Mode demo snapshot diaktifkan",
+    }
+  }
+
   const host = API_HOSTS[region]
   const groups = chunk([...items].sort(), 20)
   const date = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
   const sortedCities = [...cities].sort().join(",")
+  let errorCount = 0
 
   const batches = await mapWithConcurrency(
     groups,
     AODP_LIMITS.concurrency,
     async (group) => {
       const key = `hourly:${region}:${group.join(",")}:${sortedCities}:${date}`
+      if (cache.ttlLeft(key) > 0) stats.cacheHits++
+
       try {
         return await cache.remember<HistoryRow[]>(key, CACHE_TTL.prices * 4, () => {
           const qs = new URLSearchParams({
@@ -245,10 +344,23 @@ export async function fetchHourlyHistory(
           return fetchJson<HistoryRow[]>(`${host}${path}?${qs}`, stats)
         })
       } catch {
+        errorCount++
         return [] as HistoryRow[]
       }
     },
   )
 
-  return batches.flat()
+  const liveRows = batches.flat()
+  stats.durationMs += Date.now() - started
+
+  if (liveRows.length === 0 && errorCount > 0 && allowFallback) {
+    return {
+      rows: buildSnapshotHistory(items, cities, [1], region, days, 1),
+      source: "snapshot",
+      fallbackReason:
+        "API riwayat per jam AODP sedang tidak merespons, menampilkan data snapshot cadangan",
+    }
+  }
+
+  return { rows: liveRows, source: "live", fallbackReason: null }
 }

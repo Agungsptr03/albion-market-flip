@@ -1,16 +1,30 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { full, money, timeAgo } from "@/lib/format"
-import { Empty, ErrorBanner, Field, ItemIcon, SummaryCard, Toggle } from "../components/ui"
+import { full, money } from "@/lib/format"
+import { usePreferences } from "../context/PreferencesContext"
+import {
+  CopyButton,
+  Drawer,
+  Empty,
+  ErrorBanner,
+  FallbackNotice,
+  Field,
+  ItemIcon,
+  MetricStrip,
+  PageHeader,
+  Toggle,
+} from "../components/ui"
 
 type StrategyRow = {
-  strategy: "raw" | "fillet" | "sauce"
+  strategy: "raw" | "chop" | "sauce1"
   output_item: string
   output_name: string
   output_price: number
   output_city: string
   fish_per_output: number
+  seaweed_per_output: number
+  seaweed_cost_per_output: number
   revenue_per_output: number
   cost_per_output: number
   net_per_fish: number
@@ -24,7 +38,7 @@ type FishingRow = {
   raw_item: string
   raw_name: string
   strategies: StrategyRow[]
-  best: "raw" | "fillet" | "sauce"
+  best: "raw" | "chop" | "sauce1"
   advantage_vs_raw: number
   verdict: string
   warnings: string[]
@@ -32,32 +46,34 @@ type FishingRow = {
 
 const STRATEGY_LABEL: Record<string, string> = {
   raw: "Jual mentah",
-  fillet: "Potong jadi fillet",
-  sauce: "Olah jadi fish sauce",
+  chop: "Cincang chops",
+  sauce1: "Fish sauce",
 }
 
-const STRATEGY_TONE: Record<string, string> = {
-  raw: "bg-sky-500/15 text-sky-400",
-  fillet: "bg-amber-500/15 text-amber-400",
-  sauce: "bg-violet-500/15 text-violet-400",
+const TIER_PRESETS: Record<string, number[]> = {
+  "4-8": [4, 5, 6, 7, 8],
+  "3-8": [3, 4, 5, 6, 7, 8],
+  "5-8": [5, 6, 7, 8],
+  "7-8": [7, 8],
 }
-
-const TIERS = [3, 4, 5, 6, 7, 8]
 
 export default function FishingPage() {
-  const [tiers, setTiers] = useState<number[]>([4, 5, 6, 7, 8])
+  const { region, demoMode } = usePreferences()
+
+  const [tierKey, setTierKey] = useState<string>("4-8")
   const [habitat, setHabitat] = useState<"all" | "freshwater" | "saltwater">("all")
   const [premium, setPremium] = useState(true)
   const [instant, setInstant] = useState(false)
-  const [spec, setSpec] = useState(0)
+  const [spec, setSpec] = useState(25)
   const [fishPerHour, setFishPerHour] = useState(250)
+  const [filterOpen, setFilterOpen] = useState(false)
+
   const [bait, setBait] = useState(0)
-  const [fishPerSauce, setFishPerSauce] = useState(5)
-  const [fishPerFillet, setFishPerFillet] = useState(1)
   const [rrr, setRrr] = useState(0.152)
   const [stationFee, setStationFee] = useState(0)
 
   const [rows, setRows] = useState<FishingRow[]>([])
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [updatedAt, setUpdatedAt] = useState("")
@@ -66,7 +82,10 @@ export default function FishingPage() {
     setLoading(true)
     setError("")
     try {
+      const tiers = TIER_PRESETS[tierKey] ?? [4, 5, 6, 7, 8]
       const params = new URLSearchParams({
+        region,
+        demo: demoMode ? "1" : "0",
         tiers: tiers.join(","),
         habitat,
         premium: String(premium),
@@ -74,18 +93,17 @@ export default function FishingPage() {
         spec: String(spec),
         fishPerHour: String(fishPerHour),
         bait: String(bait),
-        fishPerSauce: String(fishPerSauce),
-        fishPerFillet: String(fishPerFillet),
         rrr: String(rrr),
         stationFee: String(stationFee),
       })
-      const res = await fetch(`/api/fishing?${params}`)
+      const res = await fetch(`/api/fishing?${params}`, { cache: "no-store" })
       const data = await res.json()
       if (!data.ok) {
-        setError(data.error ?? "Gagal memuat data")
+        setError(data.error ?? "Gagal memuat valuasi perikanan")
         setRows([])
       } else {
         setRows(data.results ?? [])
+        setFallbackReason((data.fallback_reason as string | null) ?? null)
         setUpdatedAt(data.updated_at ?? "")
       }
     } catch (e) {
@@ -93,24 +111,11 @@ export default function FishingPage() {
     } finally {
       setLoading(false)
     }
-  }, [
-    tiers,
-    habitat,
-    premium,
-    instant,
-    spec,
-    fishPerHour,
-    bait,
-    fishPerSauce,
-    fishPerFillet,
-    rrr,
-    stationFee,
-  ])
+  }, [region, demoMode, tierKey, habitat, premium, instant, spec, fishPerHour, bait, rrr, stationFee])
 
   useEffect(() => {
     void run()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [run])
 
   const bestRow = rows
     .slice()
@@ -123,93 +128,278 @@ export default function FishingPage() {
   const bestStrategy = bestRow?.strategies.find((s) => s.strategy === bestRow.best)
 
   return (
-    <main className="mx-auto max-w-[1400px] px-4 py-6">
-      <header className="mb-5">
-        <h1 className="text-xl font-semibold tracking-tight">Pemancing</h1>
-        <p className="mt-1 text-sm text-neutral-500">
-          Jual ikan mentah, potong jadi fillet, atau olah jadi fish sauce? Semua
-          dibandingkan dalam satu satuan yang sama: silver bersih per satu ikan.
-        </p>
-      </header>
+    <main className="mx-auto max-w-[1320px] px-4 pt-7 pb-10">
+      <PageHeader
+        title="Valuasi Perikanan"
+        subtitle="Nilai bersih per satu ekor ikan antara jual mentah, cincang Chopped Fish, atau olah Basic Fish Sauce."
+        updatedAt={updatedAt}
+        loading={loading}
+        onRefresh={() => void run()}
+        actionLabel="Hitung ulang"
+      />
 
+      <FallbackNotice reason={fallbackReason} />
       {error ? <ErrorBanner message={error} /> : null}
 
-      <div className="grid gap-5 lg:grid-cols-[300px_1fr]">
-        <aside className="card h-fit">
-          <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-400">
-            Tier
-          </h2>
-          <div className="mb-4 flex flex-wrap gap-1.5">
-            {TIERS.map((t) => (
-              <button
-                key={t}
-                onClick={() =>
-                  setTiers((prev) =>
-                    prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t].sort(),
-                  )
-                }
-                className={`chip border px-2.5 py-1 ${
-                  tiers.includes(t)
-                    ? "border-amber-500 bg-amber-500/10 text-amber-400"
-                    : "border-neutral-700 text-neutral-500"
-                }`}
-              >
-                T{t}
-              </button>
-            ))}
-          </div>
+      <MetricStrip
+        items={[
+          {
+            label: "Tier tertinggi",
+            value: bestRow ? `T${bestRow.tier} ${bestRow.raw_name}` : "-",
+            sub: bestStrategy ? `${bestStrategy.output_city}` : "belum ada data",
+            mono: false,
+          },
+          {
+            label: "Strategi optimal",
+            value: bestRow ? STRATEGY_LABEL[bestRow.best] : "-",
+            sub: bestStrategy ? `${full(bestStrategy.net_per_fish)} silver / ekor` : "-",
+            mono: false,
+          },
+          {
+            label: "Estimasi per jam",
+            value: bestStrategy ? money(bestStrategy.silver_per_hour) : "-",
+            sub: `asumsi ${fishPerHour} tangkapan/jam`,
+            tone: bestStrategy ? "positive" : "default",
+          },
+        ]}
+      />
 
-          <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-400">
-            Perairan
-          </h2>
-          <div className="mb-4 flex flex-wrap gap-1.5">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="segmented">
             {(["all", "freshwater", "saltwater"] as const).map((h) => (
               <button
                 key={h}
+                type="button"
                 onClick={() => setHabitat(h)}
-                className={`chip border px-2.5 py-1 ${
-                  habitat === h
-                    ? "border-sky-500 bg-sky-500/10 text-sky-400"
-                    : "border-neutral-700 text-neutral-500"
-                }`}
+                className={`segmented-item${habitat === h ? " active" : ""}`}
               >
-                {h === "all" ? "Semua" : h === "freshwater" ? "Air tawar" : "Air laut"}
+                {h === "all" ? "Semua Perairan" : h === "freshwater" ? "Air Tawar" : "Air Laut"}
               </button>
             ))}
           </div>
 
-          <Toggle label="Punya Premium (pajak 4%)" checked={premium} onChange={setPremium} />
-          <Toggle
-            label="Jual instan ke buy order"
-            checked={instant}
-            onChange={setInstant}
-          />
-
-          <Field
-            label="Level spesialisasi Cook (0-100)"
-            hint="0 = belum unlock. Tier tinggi otomatis ditandai tidak bisa di-craft."
+          <select
+            aria-label="Pilih rentang tier ikan"
+            value={tierKey}
+            onChange={(e) => setTierKey(e.target.value)}
+            className="select-clean"
           >
-            <input
-              type="number"
-              value={spec}
-              min={0}
-              max={100}
-              onChange={(e) => setSpec(Number(e.target.value))}
-              className="input"
-            />
-          </Field>
+            <option value="4-8">Tier T4 - T8</option>
+            <option value="3-8">Semua T3 - T8</option>
+            <option value="5-8">Tier T5 - T8</option>
+            <option value="7-8">Hanya T7 - T8</option>
+          </select>
 
-          <Field label="Ikan per jam" hint="Dipakai untuk estimasi silver per jam.">
+          <select
+            aria-label="Pilih level spesialisasi Cook"
+            value={spec}
+            onChange={(e) => setSpec(Number(e.target.value))}
+            className="select-clean"
+          >
+            <option value={0}>Spec Cook 0 (Pemula)</option>
+            <option value={25}>Spec Cook 25</option>
+            <option value={50}>Spec Cook 50</option>
+            <option value={100}>Spec Cook 100</option>
+          </select>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setFilterOpen(true)}
+          className="btn-ghost"
+        >
+          Parameter
+        </button>
+      </div>
+
+      {rows.length === 0 && !loading ? (
+        <Empty text="Data ikan belum tersedia untuk saringan ini." />
+      ) : (
+        <>
+          <div className="surface-panel hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className="th">Ikan</th>
+                  <th className="th text-right">Jual Mentah</th>
+                  <th className="th text-right">Cincang Chops</th>
+                  <th className="th text-right">Olah Fish Sauce</th>
+                  <th className="th">Rekomendasi</th>
+                  <th className="th text-right">Estimasi / Jam</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {rows.map((row) => {
+                  const rawS = row.strategies.find((s) => s.strategy === "raw")
+                  const chopS = row.strategies.find((s) => s.strategy === "chop")
+                  const sauceS = row.strategies.find((s) => s.strategy === "sauce1")
+                  const bestS = row.strategies.find((s) => s.strategy === row.best) ?? rawS
+
+                  return (
+                    <tr
+                      key={row.tier}
+                      className="group transition hover:bg-white/[0.025]"
+                    >
+                      <td className="td">
+                        <div className="flex items-center gap-3">
+                          <ItemIcon id={row.raw_item} size={28} />
+                          <div>
+                            <div className="flex items-center gap-1.5 font-medium text-[#EDEDEF]">
+                              <span>{row.raw_name}</span>
+                              <CopyButton text={row.raw_name} />
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                              Tier {row.tier} · {row.verdict}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div
+                          className={
+                            row.best === "raw" ? "font-medium text-[#34D399]" : "text-[#EDEDEF]"
+                          }
+                        >
+                          {rawS ? full(rawS.net_per_fish) : "-"}
+                        </div>
+                        <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                          {rawS ? `${rawS.output_city}` : "-"}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div
+                          className={
+                            row.best === "chop" ? "font-medium text-[#34D399]" : "text-[#8F96A3]"
+                          }
+                        >
+                          {chopS ? full(chopS.net_per_fish) : "-"}
+                        </div>
+                        <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                          {chopS ? `chops @ ${full(chopS.output_price)}` : "-"}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        {sauceS && !sauceS.unavailable ? (
+                          <>
+                            <div
+                              className={
+                                row.best === "sauce1"
+                                  ? "font-medium text-[#34D399]"
+                                  : "text-[#8F96A3]"
+                              }
+                            >
+                              {full(sauceS.net_per_fish)}
+                            </div>
+                            <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                              seaweed {full(sauceS.seaweed_cost_per_output)}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="text-[#5E6573]">
+                              {sauceS ? full(sauceS.net_per_fish) : "-"}
+                            </div>
+                            <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                              butuh Spec lebih tinggi
+                            </div>
+                          </>
+                        )}
+                      </td>
+
+                      <td className="td">
+                        <span className="inline-flex items-center gap-2 text-xs text-[#EDEDEF]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                          <span>{STRATEGY_LABEL[row.best]}</span>
+                        </span>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div className="font-semibold text-[#EDEDEF]">
+                          {bestS ? money(bestS.silver_per_hour) : "-"}
+                        </div>
+                        <div className="mt-0.5 font-sans text-[11px] text-[#5E6573]">
+                          {fishPerHour} ekor/jam
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="grid gap-2.5 md:hidden">
+            {rows.map((row) => {
+              const rawS = row.strategies.find((s) => s.strategy === "raw")
+              const chopS = row.strategies.find((s) => s.strategy === "chop")
+              const sauceS = row.strategies.find((s) => s.strategy === "sauce1")
+              const bestS = row.strategies.find((s) => s.strategy === row.best) ?? rawS
+
+              return (
+                <div key={row.tier} className="surface-panel p-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ItemIcon id={row.raw_item} size={32} />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-[#EDEDEF]">
+                          T{row.tier} {row.raw_name}
+                        </div>
+                        <div className="text-xs text-[#34D399]">
+                          {STRATEGY_LABEL[row.best]}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right font-mono text-sm font-semibold tabular-nums text-[#EDEDEF]">
+                      {bestS ? money(bestS.silver_per_hour) : "-"}/jam
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-3 border-t border-white/[0.06] pt-2.5 text-xs">
+                    <div>
+                      <div className="text-[11px] text-[#5E6573]">Mentah</div>
+                      <div className="font-mono tabular-nums text-[#EDEDEF]">
+                        {rawS ? full(rawS.net_per_fish) : "-"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#5E6573]">Chops</div>
+                      <div className="font-mono tabular-nums text-[#8F96A3]">
+                        {chopS ? full(chopS.net_per_fish) : "-"}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[11px] text-[#5E6573]">Sauce</div>
+                      <div className="font-mono tabular-nums text-[#8F96A3]">
+                        {sauceS && !sauceS.unavailable ? full(sauceS.net_per_fish) : "Terkunci"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </>
+      )}
+
+      <Drawer open={filterOpen} onClose={() => setFilterOpen(false)} title="Parameter Perikanan">
+        <div className="space-y-1">
+          <Field label={`Tangkapan rata-rata: ${fishPerHour} ekor/jam`}>
             <input
-              type="number"
+              type="range"
+              min={30}
+              max={600}
+              step={10}
               value={fishPerHour}
-              min={1}
               onChange={(e) => setFishPerHour(Number(e.target.value))}
-              className="input"
+              className="w-full accent-[#EDEDEF]"
             />
           </Field>
 
-          <Field label="Biaya umpan per ikan" hint="Isi 0 kalau umpan bikin sendiri.">
+          <Field label="Biaya umpan per ekor (silver)">
             <input
               type="number"
               value={bait}
@@ -219,29 +409,9 @@ export default function FishingPage() {
             />
           </Field>
 
-          <Field label="Ikan per 1 fish sauce" hint="Cek resep asli di dalam game.">
-            <input
-              type="number"
-              value={fishPerSauce}
-              min={1}
-              onChange={(e) => setFishPerSauce(Number(e.target.value))}
-              className="input"
-            />
-          </Field>
-
-          <Field label="Ikan per 1 fillet">
-            <input
-              type="number"
-              value={fishPerFillet}
-              min={1}
-              onChange={(e) => setFishPerFillet(Number(e.target.value))}
-              className="input"
-            />
-          </Field>
-
           <Field
             label="Return rate crafting"
-            hint="0.152 biasa, 0.367 kota bonus, 0.435 focus, 0.539 focus + kota bonus."
+            hint="0.152 dasar, 0.367 kota bonus, 0.435 dengan Focus"
           >
             <input
               type="number"
@@ -254,7 +424,7 @@ export default function FishingPage() {
             />
           </Field>
 
-          <Field label="Biaya station per 100 nutrition" hint="0 kalau pakai island sendiri.">
+          <Field label="Biaya stasiun / 100 nutrition">
             <input
               type="number"
               value={stationFee}
@@ -264,127 +434,10 @@ export default function FishingPage() {
             />
           </Field>
 
-          <button onClick={run} disabled={loading} className="btn-primary w-full">
-            {loading ? "Menghitung..." : "Hitung ulang"}
-          </button>
-        </aside>
-
-        <section>
-          {bestRow && bestStrategy ? (
-            <div className="mb-5 grid gap-3 sm:grid-cols-3">
-              <SummaryCard
-                label="Tier terbaik sekarang"
-                value={`T${bestRow.tier}`}
-                hint={bestRow.raw_name}
-              />
-              <SummaryCard
-                label="Strategi terbaik"
-                value={STRATEGY_LABEL[bestRow.best]}
-                tone="good"
-                hint={`${full(bestStrategy.net_per_fish)} silver per ikan`}
-              />
-              <SummaryCard
-                label="Estimasi per jam"
-                value={money(bestStrategy.silver_per_hour)}
-                hint={`pada ${fishPerHour} ikan per jam`}
-              />
-            </div>
-          ) : null}
-
-          {rows.length === 0 && !loading ? (
-            <Empty text="Belum ada data. Kalau ini muncul terus, jalankan npm run items:sync dulu supaya daftar ID ikan terisi." />
-          ) : null}
-
-          <div className="space-y-4">
-            {rows.map((row) => (
-              <div key={row.tier} className="card">
-                <div className="mb-3 flex items-start gap-3">
-                  <ItemIcon id={row.raw_item} size={40} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium">
-                        T{row.tier} - {row.raw_name}
-                      </span>
-                      <span className={`chip ${STRATEGY_TONE[row.best]}`}>
-                        {STRATEGY_LABEL[row.best]}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-sm text-neutral-400">{row.verdict}</p>
-                  </div>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-neutral-800 text-left text-xs uppercase tracking-wide text-neutral-500">
-                        <th className="th">Strategi</th>
-                        <th className="th">Item dijual</th>
-                        <th className="th text-right">Harga pasar</th>
-                        <th className="th">Kota</th>
-                        <th className="th text-right">Ikan / output</th>
-                        <th className="th text-right">Bersih per ikan</th>
-                        <th className="th text-right">Silver / jam</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {row.strategies.map((s) => {
-                        const isBest = s.strategy === row.best
-                        return (
-                          <tr
-                            key={s.strategy}
-                            className={`border-b border-neutral-900 ${
-                              s.unavailable ? "opacity-45" : ""
-                            } ${isBest ? "bg-emerald-500/5" : ""}`}
-                          >
-                            <td className="td">
-                              <span className={`chip ${STRATEGY_TONE[s.strategy]}`}>
-                                {STRATEGY_LABEL[s.strategy]}
-                              </span>
-                            </td>
-                            <td className="td text-xs text-neutral-400">
-                              {s.output_name}
-                              {s.reason ? (
-                                <div className="text-[11px] text-amber-500">{s.reason}</div>
-                              ) : null}
-                            </td>
-                            <td className="td text-right">{full(s.output_price)}</td>
-                            <td className="td text-xs text-neutral-400">{s.output_city}</td>
-                            <td className="td text-right">{s.fish_per_output}</td>
-                            <td
-                              className={`td text-right font-medium ${
-                                isBest ? "text-emerald-400" : "text-neutral-200"
-                              }`}
-                            >
-                              {full(s.net_per_fish)}
-                            </td>
-                            <td className="td text-right text-neutral-400">
-                              {money(s.silver_per_hour)}
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                {row.warnings.length ? (
-                  <ul className="mt-3 space-y-1 text-[11px] text-amber-500/90">
-                    {row.warnings.map((w, i) => (
-                      <li key={i}>- {w}</li>
-                    ))}
-                  </ul>
-                ) : null}
-              </div>
-            ))}
-          </div>
-
-          {updatedAt ? (
-            <p className="mt-4 text-xs text-neutral-600">
-              Data pasar diperbarui {timeAgo(updatedAt)}.
-            </p>
-          ) : null}
-        </section>
-      </div>
+          <Toggle label="Akun Premium (pajak 4%)" checked={premium} onChange={setPremium} />
+          <Toggle label="Jual instan ke Buy Order" checked={instant} onChange={setInstant} />
+        </div>
+      </Drawer>
     </main>
   )
 }

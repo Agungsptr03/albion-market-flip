@@ -10,6 +10,8 @@ import {
   type RefiningLine,
 } from "@/lib/domain/refining"
 import { ROYAL_CITIES } from "@/lib/constants"
+import { ageHours } from "@/lib/domain/arbitrage"
+import { checkRateLimitIp } from "@/lib/security"
 import * as v from "@/lib/validate"
 
 export const dynamic = "force-dynamic"
@@ -24,13 +26,94 @@ const LINES: RefiningLine[] = [
   "stoneblock",
 ]
 
+const MAX_ROW_AGE_HOURS = 24
+
 /**
- * GET /api/refine
- * Menghitung profit refining untuk semua jalur & tier yang diminta,
- * memakai harga pasar terkini di kota yang dipilih.
+ * Kumpulkan harga per item lintas kota. Buy book = sell_price_min termurah
+ * (harga beli instan pemain). Sell book = harga jual terbaik, TANPA Black
+ * Market, TANPA row basi, dan outlier ekstrem dibatasi terhadap kota
+ * terbaik kedua agar margin tidak menggelembung.
  */
+function buildBooks(rows: Awaited<ReturnType<typeof fetchPrices>>["rows"]) {
+  const buyCandidates = new Map<string, { price: number; city: string; age: number | null }[]>()
+  const sellCandidates = new Map<string, { price: number; city: string; age: number | null }[]>()
+
+  for (const row of rows) {
+    if (row.city === "Black Market") continue
+
+    const sellAge = ageHours(row.sell_price_min_date)
+    if (sellAge != null && sellAge > MAX_ROW_AGE_HOURS) continue
+
+    if (row.sell_price_min > 0) {
+      const list = buyCandidates.get(row.item_id) ?? []
+      list.push({ price: row.sell_price_min, city: row.city, age: sellAge })
+      buyCandidates.set(row.item_id, list)
+    }
+  }
+
+  const buyBook = new Map<string, { price: number; city: string; stale: boolean }>()
+  for (const [itemId, list] of buyCandidates) {
+    list.sort((a, b) => a.price - b.price)
+    const cheapest = list[0]
+    if (cheapest) {
+      buyBook.set(itemId, { price: cheapest.price, city: cheapest.city, stale: false })
+    }
+  }
+
+  // Sell book butuh juga buy_price_max untuk mode instant; kedua mode
+  // memakai row yang sama, jadi kumpulkan dari rows yang sudah bersih.
+  const sellRaw = new Map<string, { price: number; city: string; age: number | null; instant: number }[]>()
+  for (const row of rows) {
+    if (row.city === "Black Market") continue
+    const sellAge = ageHours(row.sell_price_min_date)
+    const buyAge = ageHours(row.buy_price_max_date)
+    const ageFresh = Math.min(
+      sellAge != null && sellAge >= 0 ? sellAge : 0,
+      buyAge != null && buyAge >= 0 ? buyAge : 0,
+    )
+    if (ageFresh > MAX_ROW_AGE_HOURS) continue
+
+    const orderPrice = row.sell_price_min
+    if (orderPrice > 0) {
+      const list = sellRaw.get(row.item_id) ?? []
+      list.push({ price: orderPrice, city: row.city, age: sellAge, instant: row.buy_price_max })
+      sellRaw.set(row.item_id, list)
+    }
+  }
+
+  const sellBook = new Map<string, { price: number; city: string; stale: boolean }>()
+  for (const [itemId, list] of sellRaw) {
+    list.sort((a, b) => b.price - a.price)
+    const top = list[0]
+    const second = list[1]
+    if (!top) continue
+
+    // Batasi outlier: kalau harga teratas > 3x kota terbaik kedua, pakai
+    // kota kedua (atau bat di 3x) supaya margin realistis.
+    let price = top.price
+    let city = top.city
+    if (second && top.price > second.price * 3) {
+      price = second.price
+      city = second.city
+    }
+    sellBook.set(itemId, { price, city, stale: false })
+  }
+
+  return { buyBook, sellBook }
+}
+
 export async function GET(request: Request) {
+  const rate = checkRateLimitIp(request, "refine", 30)
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { ok: false, error: `Terlalu banyak permintaan. Coba lagi dalam ${rate.retryAfterSec} detik.` },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } },
+    )
+  }
+
   const { searchParams } = new URL(request.url)
+  const forceSnapshot =
+    searchParams.get("mode") === "snapshot" || v.bool(searchParams.get("demo"))
 
   const region = v.region(searchParams.get("region"))
   const cities = v.cityList(searchParams.get("cities"))
@@ -41,8 +124,6 @@ export async function GET(request: Request) {
   const quantity = v.num(searchParams.get("qty"), 100, 1, 1_000_000)
   const sellInstant = v.bool(searchParams.get("instant"))
   const focusPerCraft = v.num(searchParams.get("focusPerCraft"), 0, 0, 10_000)
-  // ENCHANT 0-4 (notasi in-game). Refining enchant memakai raw enchant
-  // dengan tingkat yang sama.
   const enchant = v.enchantList(searchParams.get("enchant"))[0] ?? 0
 
   const customRrr = searchParams.get("rrr")
@@ -63,34 +144,32 @@ export async function GET(request: Request) {
     const items = [
       ...new Set(lines.flatMap((line) => requiredItemsFor(line, tiers, enchant))),
     ]
-    const { rows, partialErrors } = await fetchPrices(
+    const { rows, partialErrors, source, fallbackReason } = await fetchPrices(
       items,
       cities,
       [1],
       region,
       stats,
+      { forceSnapshot, allowSnapshotFallback: true },
     )
 
-    // Harga beli termurah lintas kota & harga jual terbaik lintas kota.
-    const buyBook = new Map<string, { price: number; city: string }>()
-    const sellBook = new Map<string, { price: number; city: string }>()
+    const { buyBook, sellBook } = buildBooks(rows)
 
-    for (const row of rows) {
-      if (row.sell_price_min > 0) {
-        const current = buyBook.get(row.item_id)
-        if (!current || row.sell_price_min < current.price) {
-          buyBook.set(row.item_id, { price: row.sell_price_min, city: row.city })
-        }
-        const sellRef = sellBook.get(row.item_id)
-        if (!sellRef || row.sell_price_min > sellRef.price) {
-          sellBook.set(row.item_id, { price: row.sell_price_min, city: row.city })
+    // Mode instant: harga jual diambil dari buy_price_max per kota.
+    if (sellInstant) {
+      const instantMap = new Map<string, { price: number; city: string }>()
+      for (const row of rows) {
+        if (row.city === "Black Market") continue
+        const age = ageHours(row.buy_price_max_date)
+        if (age != null && age > MAX_ROW_AGE_HOURS) continue
+        if (row.buy_price_max <= 0) continue
+        const current = instantMap.get(row.item_id)
+        if (!current || row.buy_price_max > current.price) {
+          instantMap.set(row.item_id, { price: row.buy_price_max, city: row.city })
         }
       }
-      if (sellInstant && row.buy_price_max > 0) {
-        const sellRef = sellBook.get(row.item_id)
-        if (!sellRef || row.buy_price_max > sellRef.price) {
-          sellBook.set(row.item_id, { price: row.buy_price_max, city: row.city })
-        }
+      for (const [id, entry] of instantMap) {
+        sellBook.set(id, { price: entry.price, city: entry.city, stale: false })
       }
     }
 
@@ -106,9 +185,10 @@ export async function GET(request: Request) {
 
         const raw = buyBook.get(rawId)
         const refined = sellBook.get(refinedId)
-        const lower = lowerId ? buyBook.get(lowerId) : { price: 0, city: "-" }
+        const lower = lowerId ? buyBook.get(lowerId) : undefined
 
-        if (!raw || !refined || !lower) continue
+        if (!raw || !refined) continue
+        if (lowerId && !lower) continue
 
         const returnRate = customRrr
           ? v.num(customRrr, RRR_PRESETS.base, 0, 0.95)
@@ -125,7 +205,7 @@ export async function GET(request: Request) {
           enchant,
           line,
           rawPrice: raw.price,
-          lowerRefinedPrice: lower.price,
+          lowerRefinedPrice: lower?.price ?? 0,
           refinedSellPrice: refined.price,
           returnRate,
           stationFeePer100Nutrition: stationFee,
@@ -143,7 +223,7 @@ export async function GET(request: Request) {
           lower_item: lowerId,
           raw_price: raw.price,
           raw_city: raw.city,
-          lower_price: lower.price,
+          lower_price: lower?.price ?? 0,
           refined_price: refined.price,
           refined_city: refined.city,
           enchant,
@@ -156,28 +236,37 @@ export async function GET(request: Request) {
 
     results.sort((a, b) => b.total_profit - a.total_profit)
 
-    return NextResponse.json({
-      ok: true,
-      region,
-      updated_at: new Date().toISOString(),
-      assumptions: {
-        return_rate_presets: RRR_PRESETS,
-        note:
-          "Return rate adalah input, bukan konstanta. Verifikasi angkanya di dalam game sebelum memakai modal besar.",
-        premium,
-        focus,
-        enchant,
-        station_fee_per_100_nutrition: stationFee,
+    return NextResponse.json(
+      {
+        ok: true,
+        region,
+        data_source: source,
+        fallback_reason: fallbackReason,
+        updated_at: new Date().toISOString(),
+        assumptions: {
+          return_rate_presets: RRR_PRESETS,
+          note:
+            "Return rate adalah input estimasi. Black Market dan data basi lebih dari 24 jam dikecualikan dari perhitungan.",
+          premium,
+          focus,
+          enchant,
+          station_fee_per_100_nutrition: stationFee,
+        },
+        diagnostics: {
+          requests: stats.requests,
+          cache_hits: stats.cacheHits,
+          duration_ms: stats.durationMs,
+          partial_errors: partialErrors.slice(0, 5),
+        },
+        count: results.length,
+        results,
       },
-      diagnostics: {
-        requests: stats.requests,
-        cache_hits: stats.cacheHits,
-        duration_ms: stats.durationMs,
-        partial_errors: partialErrors.slice(0, 5),
+      {
+        headers: {
+          "Cache-Control": "public, s-maxage=30, stale-while-revalidate=90",
+        },
       },
-      count: results.length,
-      results,
-    })
+    )
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Gagal menghitung refining"

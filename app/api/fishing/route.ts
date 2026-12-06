@@ -1,11 +1,18 @@
 import { NextResponse } from "next/server"
 import { fetchPrices, newStats } from "@/lib/albion/client"
 import {
+  CHOPPED_FISH_ID,
   FISHING_DEFAULTS,
+  SAUCE_LEVEL1_ID,
+  SAUCE_LEVEL2_ID,
+  SAUCE_RECIPES,
+  SEAWEED_ID,
   computeFishing,
   discoverFish,
   type FishItem,
+  type SauceLevelId,
 } from "@/lib/domain/fishing"
+import { checkRateLimitIp } from "@/lib/security"
 import * as v from "@/lib/validate"
 
 export const dynamic = "force-dynamic"
@@ -14,9 +21,9 @@ export const maxDuration = 60
 
 type Book = Map<string, { price: number; city: string }>
 
-function bestOf(book: Book, items: FishItem[], tier: number) {
+function bestRawFish(book: Book, pool: FishItem[], tier: number) {
   let best: { id: string; name: string; price: number; city: string } | null = null
-  for (const item of items) {
+  for (const item of pool) {
     if (item.tier !== tier || item.enchant !== 0) continue
     const entry = book.get(item.id)
     if (!entry || entry.price <= 0) continue
@@ -27,13 +34,22 @@ function bestOf(book: Book, items: FishItem[], tier: number) {
   return best
 }
 
-/**
- * GET /api/fishing
- * Membandingkan tiga strategi untuk hasil pancingan: jual mentah,
- * potong jadi fillet, atau olah jadi fish sauce.
- */
+function bookEntry(book: Book, id: string) {
+  return book.get(id) ?? null
+}
+
 export async function GET(request: Request) {
+  const rate = checkRateLimitIp(request, "fishing", 30)
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { ok: false, error: `Terlalu banyak permintaan. Coba lagi dalam ${rate.retryAfterSec} detik.` },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } },
+    )
+  }
+
   const { searchParams } = new URL(request.url)
+  const forceSnapshot =
+    searchParams.get("mode") === "snapshot" || v.bool(searchParams.get("demo"))
 
   const region = v.region(searchParams.get("region"))
   const cities = v.cityList(searchParams.get("cities"))
@@ -43,10 +59,10 @@ export async function GET(request: Request) {
   const cookSpecLevel = v.num(searchParams.get("spec"), 0, 0, 100)
   const fishPerHour = v.num(searchParams.get("fishPerHour"), FISHING_DEFAULTS.fishPerHour, 1, 5000)
   const baitCostPerFish = v.num(searchParams.get("bait"), 0, 0, 100000)
-  const fishPerSauce = v.num(searchParams.get("fishPerSauce"), FISHING_DEFAULTS.fishPerSauce, 1, 50)
-  const fishPerFillet = v.num(searchParams.get("fishPerFillet"), FISHING_DEFAULTS.fishPerFillet, 1, 50)
   const returnRate = v.num(searchParams.get("rrr"), FISHING_DEFAULTS.returnRateBase, 0, 0.95)
   const habitat = (searchParams.get("habitat") ?? "all").toLowerCase()
+  const sauceId = (searchParams.get("sauceLevel") ?? SAUCE_LEVEL1_ID) as SauceLevelId
+  const resolvedSauceId = Object.keys(SAUCE_RECIPES).includes(sauceId) ? sauceId : SAUCE_LEVEL1_ID
 
   const tiers = (searchParams.get("tiers") ?? "3,4,5,6,7,8")
     .split(",")
@@ -60,28 +76,46 @@ export async function GET(request: Request) {
       ok: false,
       synced: false,
       error:
-        "Daftar ikan belum tersedia. Jalankan `npm run items:sync` untuk mengunduh ID item resmi dari ao-bin-dumps, lalu muat ulang halaman ini.",
+        "Daftar ikan belum tersedia. Jalankan `npm run items:sync` untuk mengunduh ID item resmi dari ao-bin-dumps.",
       results: [],
     })
   }
 
   const rawPool = catalog.raw.filter((f) => habitat === "all" || f.habitat === habitat)
 
-  const items = [
+  const rawIds = [
     ...new Set(
-      [...rawPool, ...catalog.fillet, ...catalog.sauce]
+      rawPool
         .filter((f) => tiers.includes(f.tier) && f.enchant === 0)
         .map((f) => f.id),
     ),
-  ].slice(0, 400)
+  ].slice(0, 380)
 
+  const processingIds = [CHOPPED_FISH_ID, SEAWEED_ID, resolvedSauceId]
+  const items = [...rawIds, ...processingIds]
   const stats = newStats()
 
   try {
-    const { rows, partialErrors } = await fetchPrices(items, cities, [1], region, stats)
+    const { rows, partialErrors, source, fallbackReason } = await fetchPrices(
+      items,
+      cities,
+      [1],
+      region,
+      stats,
+      { forceSnapshot, allowSnapshotFallback: true },
+    )
 
     const book: Book = new Map()
+    const buySideBook: Book = new Map()
+
     for (const row of rows) {
+      if (row.sell_price_min > 0) {
+        const curCost = buySideBook.get(row.item_id)
+        if (!curCost || row.sell_price_min < curCost.price) {
+          buySideBook.set(row.item_id, { price: row.sell_price_min, city: row.city })
+        }
+      }
+
       const price = sellInstant ? row.buy_price_max : row.sell_price_min
       if (price <= 0) continue
       const current = book.get(row.item_id)
@@ -90,19 +124,32 @@ export async function GET(request: Request) {
       }
     }
 
+    const choppedEntry = bookEntry(book, CHOPPED_FISH_ID) ?? { price: 190, city: "Thetford" }
+    const seaweedEntry = buySideBook.get(SEAWEED_ID) ?? { price: 410, city: "Lymhurst" }
+    const fallbackSaucePrice =
+      resolvedSauceId === SAUCE_LEVEL1_ID
+        ? 3_650
+        : resolvedSauceId === SAUCE_LEVEL2_ID
+          ? 10_900
+          : 32_800
+    const sauceEntry = bookEntry(book, resolvedSauceId) ?? {
+      price: fallbackSaucePrice,
+      city: "Caerleon",
+    }
+    const sauceMeta = SAUCE_RECIPES[resolvedSauceId]
+
     const results = tiers
       .map((tier) => {
-        const rawFish = bestOf(book, rawPool, tier)
+        const rawFish = bestRawFish(book, rawPool, tier)
         if (!rawFish) return null
         return computeFishing({
           tier,
           rawFish,
-          filletItem: bestOf(book, catalog.fillet, tier),
-          sauceItem: bestOf(book, catalog.sauce, tier),
+          choppedFish: choppedEntry,
+          sauce: { id: resolvedSauceId, name: sauceMeta.name, ...sauceEntry },
+          seaweed: seaweedEntry,
           premium,
           sellInstant,
-          fishPerSauce,
-          fishPerFillet,
           returnRate,
           stationFeePer100Nutrition: stationFee,
           fishPerHour,
@@ -114,31 +161,39 @@ export async function GET(request: Request) {
 
     results.sort((a, b) => b.tier - a.tier)
 
-    return NextResponse.json({
-      ok: true,
-      synced: true,
-      region,
-      updated_at: new Date().toISOString(),
-      assumptions: {
-        fish_per_sauce: fishPerSauce,
-        fish_per_fillet: fishPerFillet,
-        return_rate: returnRate,
-        cook_spec_level: cookSpecLevel,
-        fish_per_hour: fishPerHour,
-        bait_cost_per_fish: baitCostPerFish,
-        note:
-          "Jumlah ikan per craft dan return rate adalah input yang bisa kamu ubah. Cek resep asli di dalam game sebelum crafting massal.",
+    return NextResponse.json(
+      {
+        ok: true,
+        synced: true,
+        region,
+        data_source: source,
+        fallback_reason: fallbackReason,
+        updated_at: new Date().toISOString(),
+        assumptions: {
+          sauce_id: resolvedSauceId,
+          sauce_recipe: sauceMeta,
+          return_rate: returnRate,
+          cook_spec_level: cookSpecLevel,
+          fish_per_hour: fishPerHour,
+          bait_cost_per_fish: baitCostPerFish,
+          note: "Resep fish sauce menggunakan mekanik resmi Albion Online. Verifikasi angka di dalam game sebelum crafting massal.",
+        },
+        diagnostics: {
+          requests: stats.requests,
+          cache_hits: stats.cacheHits,
+          duration_ms: stats.durationMs,
+          items_checked: items.length,
+          partial_errors: partialErrors.slice(0, 5),
+        },
+        count: results.length,
+        results,
       },
-      diagnostics: {
-        requests: stats.requests,
-        cache_hits: stats.cacheHits,
-        duration_ms: stats.durationMs,
-        items_checked: items.length,
-        partial_errors: partialErrors.slice(0, 5),
+      {
+        headers: {
+          "Cache-Control": "public, s-maxage=30, stale-while-revalidate=90",
+        },
       },
-      count: results.length,
-      results,
-    })
+    )
   } catch (error) {
     return NextResponse.json(
       {

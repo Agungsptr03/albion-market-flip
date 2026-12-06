@@ -12,7 +12,6 @@
     "isolatedModules": true,
     "jsx": "preserve",
     "incremental": true,
-    "downlevelIteration": true,
     "target": "es2020",
     "plugins": [{ "name": "next" }],
     "paths": {

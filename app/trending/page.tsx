@@ -1,10 +1,22 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { CITIES } from "@/lib/constants"
-import { itemName } from "@/lib/items/catalog"
-import { full, pct, timeAgo } from "@/lib/format"
-import { Empty, ErrorBanner, Field, ItemIcon, SummaryCard, Toggle } from "../components/ui"
+import { PRESETS, itemName } from "@/lib/items/catalog"
+import { full, pct } from "@/lib/format"
+import { usePreferences } from "../context/PreferencesContext"
+import {
+  CopyButton,
+  Drawer,
+  Empty,
+  ErrorBanner,
+  FallbackNotice,
+  Field,
+  ItemIcon,
+  MetricStrip,
+  PageHeader,
+  Toggle,
+} from "../components/ui"
 
 type TrendSignal = {
   item: string
@@ -21,34 +33,39 @@ type TrendSignal = {
   verdict: string
 }
 
-const VERDICT_TONE: Record<string, string> = {
-  "hype-kuat": "bg-red-500/15 text-red-400",
-  "hype-tipis": "bg-amber-500/15 text-amber-400",
-  "pump-tanpa-volume": "bg-neutral-700/40 text-neutral-400",
-  anjlok: "bg-sky-500/15 text-sky-400",
-  normal: "bg-neutral-700/40 text-neutral-400",
-}
-
 const VERDICT_LABEL: Record<string, string> = {
-  "hype-kuat": "Hype kuat",
-  "hype-tipis": "Hype tipis",
-  "pump-tanpa-volume": "Pump kosong",
-  anjlok: "Anjlok",
+  "hype-kuat": "Permintaan kuat",
+  "hype-tipis": "Naik wajar",
+  "pump-tanpa-volume": "Order tipis",
+  anjlok: "Diskon likuid",
   normal: "Normal",
 }
 
+const VERDICT_DOT: Record<string, string> = {
+  "hype-kuat": "bg-[#34D399]",
+  "hype-tipis": "bg-[#EDEDEF]",
+  "pump-tanpa-volume": "bg-[#FBBF24]",
+  anjlok: "bg-[#60A5FA]",
+  normal: "bg-[#5E6573]",
+}
+
 export default function TrendingPage() {
+  const { region, demoMode } = usePreferences()
+
   const [scale, setScale] = useState(24)
   const [days, setDays] = useState(7)
   const [minVolume, setMinVolume] = useState(10)
   const [minChange, setMinChange] = useState(10)
   const [preset, setPreset] = useState("resource")
-  const [items, setItems] = useState("")
+  const [items, setItems] = useState<string>(() => PRESETS["resource"].items().join(","))
   const [hidePump, setHidePump] = useState(true)
   const [tab, setTab] = useState<"hype" | "dips">("hype")
+  const [searchQuery, setSearchQuery] = useState("")
+  const [filterOpen, setFilterOpen] = useState(false)
 
   const [hype, setHype] = useState<TrendSignal[]>([])
   const [dips, setDips] = useState<TrendSignal[]>([])
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
@@ -56,9 +73,13 @@ export default function TrendingPage() {
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const res = await fetch(`/api/items?preset=${preset}`)
-      const json = await res.json()
-      if (!cancelled && json.ok) setItems((json.items as string[]).join(","))
+      try {
+        const res = await fetch(`/api/items?preset=${preset}`)
+        const json = await res.json()
+        if (!cancelled && json.ok) setItems((json.items as string[]).join(","))
+      } catch {
+        // Abaikan
+      }
     })()
     return () => {
       cancelled = true
@@ -71,7 +92,8 @@ export default function TrendingPage() {
     setError(null)
     try {
       const qs = new URLSearchParams({
-        region: "east",
+        region,
+        demo: demoMode ? "1" : "0",
         items,
         cities: CITIES.join(","),
         scale: String(scale),
@@ -82,204 +104,302 @@ export default function TrendingPage() {
       })
       const res = await fetch(`/api/trending?${qs}`, { cache: "no-store" })
       const json = await res.json()
-      if (!json.ok) throw new Error(json.error ?? "Gagal memuat tren")
+      if (!json.ok) throw new Error(json.error ?? "Gagal memuat momentum pasar")
       setHype(json.hype as TrendSignal[])
       setDips(json.dips as TrendSignal[])
+      setFallbackReason((json.fallback_reason as string | null) ?? null)
       setUpdatedAt(json.updated_at as string)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Terjadi kesalahan")
     } finally {
       setLoading(false)
     }
-  }, [items, scale, days, minVolume, minChange])
+  }, [region, demoMode, items, scale, days, minVolume, minChange])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const list = tab === "hype" ? hype : dips
-  const filtered = hidePump && tab === "hype"
-    ? list.filter((s) => s.verdict !== "pump-tanpa-volume")
-    : list
+  const filtered = useMemo(() => {
+    const base = tab === "hype" ? hype : dips
+    const clean =
+      hidePump && tab === "hype"
+        ? base.filter((s) => s.verdict !== "pump-tanpa-volume")
+        : base
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return clean
+    return clean.filter(
+      (s) =>
+        s.item.toLowerCase().includes(q) ||
+        itemName(s.item).toLowerCase().includes(q) ||
+        s.city.toLowerCase().includes(q),
+    )
+  }, [tab, hype, dips, hidePump, searchQuery])
 
   const strongest = filtered[0]
   const kuatCount = hype.filter((s) => s.verdict === "hype-kuat").length
 
   return (
-    <main className="mx-auto max-w-[1400px] px-4 py-6">
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Item Sedang Hype</h1>
-          <p className="text-sm text-neutral-400">
-            Harga naik <em>dan</em> volume naik = permintaan nyata. Harga naik tapi volume turun = order tipis.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <span className="text-xs text-neutral-500">{timeAgo(updatedAt)}</span>
-          <button onClick={() => void load()} disabled={loading} className="btn-primary">
-            {loading ? "Menganalisis..." : "Perbarui"}
-          </button>
-        </div>
-      </header>
+    <main className="mx-auto max-w-[1320px] px-4 pt-7 pb-10">
+      <PageHeader
+        title="Momentum Pasar"
+        subtitle="Memisahkan lonjakan permintaan nyata dari kenaikan semu ber-volume tipis."
+        updatedAt={updatedAt}
+        loading={loading}
+        onRefresh={() => void load()}
+        actionLabel="Perbarui"
+      />
 
+      <FallbackNotice reason={fallbackReason} />
       {error ? <ErrorBanner message={error} /> : null}
 
-      <section className="mb-6 grid gap-3 sm:grid-cols-3">
-        <SummaryCard label="Sinyal hype" value={String(hype.length)} hint={`${kuatCount} tergolong kuat`} />
-        <SummaryCard
-          label="Paling panas"
-          value={strongest ? itemName(strongest.item) : "-"}
-          tone="warn"
-          hint={strongest ? `${strongest.city} - ${pct(strongest.price_change_pct)}` : "belum ada"}
-        />
-        <SummaryCard label="Item anjlok" value={String(dips.length)} hint="kandidat borong murah" />
-      </section>
+      <MetricStrip
+        items={[
+          {
+            label: "Sinyal naik",
+            value: String(hype.length),
+            sub: `${kuatCount} terkonfirmasi volume kuat`,
+          },
+          {
+            label: "Pergerakan utama",
+            value: strongest ? itemName(strongest.item) : "-",
+            sub: strongest
+              ? `${strongest.city} (${strongest.price_change_pct >= 0 ? "+" : ""}${pct(strongest.price_change_pct)})`
+              : "belum ada sinyal",
+            mono: false,
+          },
+          {
+            label: "Diskon likuid",
+            value: String(dips.length),
+            sub: "harga turun tajam, transaksi aktif",
+          },
+        ]}
+      />
 
-      <div className="grid gap-6 lg:grid-cols-[300px_1fr]">
-        <aside className="card h-fit lg:sticky lg:top-16">
-          <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-400">
-            Pengaturan
-          </h2>
-
-          <Field label="Skala waktu">
-            <select
-              value={scale}
-              onChange={(e) => {
-                const next = Number(e.target.value)
-                setScale(next)
-                setDays(next === 1 ? 2 : 7)
-              }}
-              className="input"
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="segmented">
+            <button
+              type="button"
+              onClick={() => setTab("hype")}
+              className={`segmented-item${tab === "hype" ? " active" : ""}`}
             >
-              <option value={24}>Harian (tren beberapa hari)</option>
-              <option value={1}>Per jam (momentum cepat)</option>
-            </select>
-          </Field>
+              Sedang Naik ({hype.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("dips")}
+              className={`segmented-item${tab === "dips" ? " active" : ""}`}
+            >
+              Sedang Anjlok ({dips.length})
+            </button>
+          </div>
 
-          <Field label={`Jendela analisis: ${days} hari`}>
-            <input
-              type="range"
-              min={2}
-              max={30}
-              value={days}
-              onChange={(e) => setDays(Number(e.target.value))}
-              className="w-full accent-amber-500"
-            />
-          </Field>
+          <select
+            aria-label="Pilih kelompok item"
+            value={preset}
+            onChange={(e) => setPreset(e.target.value)}
+            className="select-clean"
+          >
+            <option value="resource">Resource T4-T6</option>
+            <option value="refined_high">Refined T7-T8</option>
+            <option value="enchanted">Resource Enchant</option>
+            <option value="gear_bm">Gear Black Market</option>
+            <option value="bag_cape">Bag &amp; Cape</option>
+          </select>
 
-          <Field label={`Volume rata-rata minimum: ${minVolume}`} hint="buang item mati">
+          <select
+            aria-label="Pilih resolusi waktu"
+            value={scale}
+            onChange={(e) => {
+              const next = Number(e.target.value)
+              setScale(next)
+              setDays(next === 1 ? 2 : 7)
+            }}
+            className="select-clean"
+          >
+            <option value={24}>Harian (7 hari)</option>
+            <option value={1}>Per jam (48 jam)</option>
+          </select>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cari item atau kota..."
+            className="input w-44 sm:w-52"
+          />
+          <button
+            type="button"
+            onClick={() => setFilterOpen(true)}
+            className="btn-ghost"
+          >
+            Filter
+          </button>
+        </div>
+      </div>
+
+      {filtered.length === 0 && !loading ? (
+        <Empty text="Belum ada sinyal pada ambang ini. Buka Filter untuk menurunkan deviasi harga minimum." />
+      ) : (
+        <>
+          <div className="surface-panel hidden overflow-x-auto md:block">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className="th">Item</th>
+                  <th className="th">Kota</th>
+                  <th className="th text-right">Harga Pasar</th>
+                  <th className="th text-right">Perubahan</th>
+                  <th className="th">Indikasi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {filtered.map((s, i) => {
+                  const name = itemName(s.item)
+                  return (
+                    <tr
+                      key={`${s.item}-${s.city}-${i}`}
+                      className="group transition hover:bg-white/[0.025]"
+                    >
+                      <td className="td">
+                        <div className="flex items-center gap-3">
+                          <ItemIcon id={s.item} size={28} />
+                          <div>
+                            <div className="flex items-center gap-1.5 font-medium text-[#EDEDEF]">
+                              <span>{name}</span>
+                              <CopyButton text={name} />
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                              Vol rata-rata {full(s.avg_volume)}/hari · Z {s.z_score.toFixed(1)}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="td text-[#8F96A3]">{s.city}</td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div className="text-[#EDEDEF]">{full(s.latest_price)}</div>
+                        <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                          rata-rata {full(s.avg_price)}
+                        </div>
+                      </td>
+
+                      <td className="td text-right font-mono tabular-nums">
+                        <div
+                          className={`font-medium ${
+                            s.price_change_pct >= 0 ? "text-[#34D399]" : "text-[#F87171]"
+                          }`}
+                        >
+                          {s.price_change_pct >= 0 ? "+" : ""}
+                          {pct(s.price_change_pct)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#5E6573]">
+                          vol {s.volume_change_pct >= 0 ? "+" : ""}
+                          {pct(s.volume_change_pct)}
+                        </div>
+                      </td>
+
+                      <td className="td">
+                        <span className="inline-flex items-center gap-2 text-xs text-[#8F96A3]">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              VERDICT_DOT[s.verdict] ?? "bg-[#5E6573]"
+                            }`}
+                          />
+                          <span>{VERDICT_LABEL[s.verdict] ?? s.verdict}</span>
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="grid gap-2.5 md:hidden">
+            {filtered.map((s, i) => {
+              const name = itemName(s.item)
+              return (
+                <div key={`${s.item}-${s.city}-${i}`} className="surface-panel p-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ItemIcon id={s.item} size={32} />
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-[#EDEDEF]">
+                          {name}
+                        </div>
+                        <div className="text-xs text-[#8F96A3]">{s.city}</div>
+                      </div>
+                    </div>
+                    <div
+                      className={`shrink-0 text-right font-mono text-sm font-semibold tabular-nums ${
+                        s.price_change_pct >= 0 ? "text-[#34D399]" : "text-[#F87171]"
+                      }`}
+                    >
+                      {s.price_change_pct >= 0 ? "+" : ""}
+                      {pct(s.price_change_pct)}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between border-t border-white/[0.06] pt-2.5 text-xs text-[#8F96A3]">
+                    <span className="font-mono tabular-nums text-[#EDEDEF]">
+                      Harga {full(s.latest_price)}
+                    </span>
+                    <span>{VERDICT_LABEL[s.verdict] ?? s.verdict}</span>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </>
+      )}
+
+      <Drawer open={filterOpen} onClose={() => setFilterOpen(false)} title="Parameter Momentum">
+        <div className="space-y-1">
+          <Field label={`Volume rata-rata min: ${minVolume}/hari`}>
             <input
               type="range"
               min={0}
               max={200}
               value={minVolume}
               onChange={(e) => setMinVolume(Number(e.target.value))}
-              className="w-full accent-amber-500"
+              className="w-full accent-[#EDEDEF]"
             />
           </Field>
 
-          <Field label={`Perubahan minimum: ${minChange}%`}>
+          <Field label={`Deviasi harga min: ${minChange}%`}>
             <input
               type="range"
               min={0}
               max={100}
               value={minChange}
               onChange={(e) => setMinChange(Number(e.target.value))}
-              className="w-full accent-amber-500"
+              className="w-full accent-[#EDEDEF]"
             />
           </Field>
 
-          <Field label="Kelompok item">
-            <select value={preset} onChange={(e) => setPreset(e.target.value)} className="input">
-              <option value="resource">Resource T4-T6</option>
-              <option value="refined_high">Refined T7-T8</option>
-              <option value="enchanted">Resource enchant</option>
-              <option value="gear_bm">Gear Black Market</option>
-              <option value="bag_cape">Bag &amp; cape</option>
-            </select>
+          <Field label={`Rentang historis: ${days} hari`}>
+            <input
+              type="range"
+              min={2}
+              max={30}
+              value={days}
+              onChange={(e) => setDays(Number(e.target.value))}
+              className="w-full accent-[#EDEDEF]"
+            />
           </Field>
 
-          <Toggle label="Sembunyikan pump tanpa volume" checked={hidePump} onChange={setHidePump} />
-        </aside>
-
-        <section>
-          <div className="mb-4 flex gap-2">
-            <button
-              onClick={() => setTab("hype")}
-              className={tab === "hype" ? "btn-primary" : "btn-ghost"}
-            >
-              Naik ({hype.length})
-            </button>
-            <button
-              onClick={() => setTab("dips")}
-              className={tab === "dips" ? "btn-primary" : "btn-ghost"}
-            >
-              Anjlok ({dips.length})
-            </button>
-          </div>
-
-          {filtered.length === 0 && !loading ? (
-            <Empty text="Belum ada sinyal. Turunkan perubahan minimum atau volume minimum." />
-          ) : (
-            <div className="overflow-x-auto rounded-2xl border border-neutral-800">
-              <table className="w-full border-collapse">
-                <thead>
-                  <tr>
-                    <th className="th">Item</th>
-                    <th className="th">Kota</th>
-                    <th className="th text-right">Harga kini</th>
-                    <th className="th text-right">Rata-rata</th>
-                    <th className="th text-right">Perubahan harga</th>
-                    <th className="th text-right">Perubahan volume</th>
-                    <th className="th text-right">Z-score</th>
-                    <th className="th">Verdict</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-800">
-                  {filtered.map((s, i) => (
-                    <tr key={`${s.item}-${s.city}-${i}`} className="bg-neutral-900/30 hover:bg-neutral-800/60">
-                      <td className="td">
-                        <div className="flex items-center gap-2">
-                          <ItemIcon id={s.item} size={28} />
-                          <div>
-                            <div className="font-medium">{itemName(s.item)}</div>
-                            <div className="text-[11px] text-neutral-500">{s.item}</div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="td text-neutral-300">{s.city}</td>
-                      <td className="td text-right">{full(s.latest_price)}</td>
-                      <td className="td text-right text-neutral-500">{full(s.avg_price)}</td>
-                      <td
-                        className={`td text-right font-medium ${
-                          s.price_change_pct >= 0 ? "text-emerald-400" : "text-red-400"
-                        }`}
-                      >
-                        {s.price_change_pct >= 0 ? "+" : ""}
-                        {pct(s.price_change_pct)}
-                      </td>
-                      <td
-                        className={`td text-right ${
-                          s.volume_change_pct >= 0 ? "text-emerald-400" : "text-red-400"
-                        }`}
-                      >
-                        {s.volume_change_pct >= 0 ? "+" : ""}
-                        {pct(s.volume_change_pct)}
-                      </td>
-                      <td className="td text-right text-neutral-400">{s.z_score.toFixed(2)}</td>
-                      <td className="td">
-                        <span className={`chip ${VERDICT_TONE[s.verdict] ?? ""}`}>
-                          {VERDICT_LABEL[s.verdict] ?? s.verdict}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      </div>
+          <Toggle
+            label="Sembunyikan kenaikan ber-volume tipis"
+            checked={hidePump}
+            onChange={setHidePump}
+          />
+        </div>
+      </Drawer>
     </main>
   )
 }

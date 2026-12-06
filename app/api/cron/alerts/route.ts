@@ -10,27 +10,18 @@ import {
   sendWebhook,
   type AlertRow,
 } from "@/lib/domain/alerts"
+import { timingSafeBearerCheck } from "@/lib/security"
 import { getServiceSupabase } from "@/lib/supabase/server"
 import { CITIES, STARTER_ITEMS, type Region } from "@/lib/constants"
 
 export const dynamic = "force-dynamic"
 export const maxDuration = 60
 
-/**
- * Cron: evaluasi semua alert aktif, kirim notifikasi, simpan riwayat harga
- * dan sinyal tren.
- *
- * Dipanggil oleh Vercel Cron (otomatis mengirim header Authorization) atau
- * manual dengan ?secret=<CRON_SECRET>.
- */
 function authorized(request: Request): boolean {
-  const secret = process.env.CRON_SECRET
-  if (!secret) return false
-
-  const header = request.headers.get("authorization") ?? ""
-  if (header === `Bearer ${secret}`) return true
-
-  return new URL(request.url).searchParams.get("secret") === secret
+  return timingSafeBearerCheck(
+    request.headers.get("authorization"),
+    process.env.CRON_SECRET,
+  )
 }
 
 export async function GET(request: Request) {
@@ -66,7 +57,6 @@ export async function GET(request: Request) {
   const results: Array<Record<string, unknown>> = []
   let sent = 0
 
-  // Kelompokkan per region supaya tidak fetch berulang.
   const byRegion = new Map<string, AlertRow[]>()
   for (const alert of active) {
     const list = byRegion.get(alert.region) ?? []
@@ -79,10 +69,22 @@ export async function GET(request: Request) {
       ...new Set(group.flatMap((a) => (a.item_ids?.length ? a.item_ids : STARTER_ITEMS))),
     ].slice(0, 400)
 
+    // Cron tidak boleh memakai snapshot fallback agar tidak mengirim notifikasi palsu
     const [priceResult, historyResult] = await Promise.all([
-      fetchPrices(items, [...CITIES], [1], region as Region, stats),
-      fetchHistory(items, [...CITIES], [1], region as Region, 7, stats),
+      fetchPrices(items, [...CITIES], [1], region as Region, stats, {
+        forceSnapshot: false,
+        allowSnapshotFallback: false,
+      }),
+      fetchHistory(items, [...CITIES], [1], region as Region, 7, stats, {
+        forceSnapshot: false,
+        allowSnapshotFallback: false,
+      }),
     ])
+
+    if (priceResult.rows.length === 0) {
+      results.push({ region, skipped: true, reason: "AODP tidak merespons" })
+      continue
+    }
 
     const liquidity = buildLiquidityMap(historyResult.rows)
     const opportunities = findOpportunities(priceResult.rows, {
@@ -95,7 +97,6 @@ export async function GET(request: Request) {
       liquidity,
     })
 
-    // Simpan riwayat harga untuk analisis tren jangka panjang.
     const historyPayload = historyResult.rows.flatMap((row) =>
       (row.data ?? []).slice(-3).map((point) => ({
         region,
@@ -116,7 +117,6 @@ export async function GET(request: Request) {
         })
     }
 
-    // Simpan sinyal tren.
     const signals = analyzeTrends(historyResult.rows, { minAvgVolume: 10, minAbsChangePct: 10 })
     if (signals.length) {
       await supabase.from("trend_signals").insert(
@@ -173,7 +173,11 @@ export async function GET(request: Request) {
     ok: true,
     evaluated: active.length,
     sent,
-    diagnostics: { requests: stats.requests, cache_hits: stats.cacheHits, duration_ms: stats.durationMs },
+    diagnostics: {
+      requests: stats.requests,
+      cache_hits: stats.cacheHits,
+      duration_ms: stats.durationMs,
+    },
     results,
   })
 }

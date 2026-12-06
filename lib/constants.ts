@@ -6,6 +6,12 @@ export const API_HOSTS = {
 
 export type Region = keyof typeof API_HOSTS
 
+export const REGIONS: ReadonlyArray<{ value: Region; label: string }> = [
+  { value: "east", label: "Asia (East)" },
+  { value: "west", label: "Americas (West)" },
+  { value: "europe", label: "Europe" },
+]
+
 export const DEFAULT_REGION: Region = "east"
 
 export const ROYAL_CITIES = [
@@ -23,14 +29,14 @@ export const CITIES = [
 ] as const
 
 /**
- * Black Market hanya punya BUY ORDER (NPC). Tidak ada sell order publik,
- * jadi mode "order" harus dimatikan untuk kota ini.
+ * Black Market hanya memiliki BUY ORDER (NPC). Tidak ada sell order publik,
+ * sehingga mode "order" dimatikan untuk kota ini.
  */
 export const INSTANT_ONLY_CITIES = new Set<string>(["Black Market"])
 
 /**
  * Black Market hanya menerima gear (weapon/armor/offhand/cape/bag), bukan
- * resource mentah atau refined. Dipakai untuk menyaring rute palsu.
+ * resource mentah atau refined. Dipakai untuk menyaring rute tidak valid.
  */
 export const BLACK_MARKET_BLOCKED_SUFFIX = [
   "_ORE",
@@ -54,15 +60,17 @@ export const TAX = {
 
 /**
  * Rate limit publik Albion Online Data Project.
- * Konservatif: 150 req/menit (batas resmi ~180) dan 250 per 5 menit (batas ~300).
+ * Dikalibrasi agar aman di lingkungan serverless Vercel (mencegah 504 timeout):
+ * timeout 6.5 detik dengan maksimal 2 retry sehingga gagal cepat ke snapshot fallback.
  */
 export const AODP_LIMITS = {
   concurrency: 6,
   perMinute: 150,
   perFiveMinutes: 250,
-  maxRetries: 4,
-  baseBackoffMs: 600,
-  timeoutMs: 15_000,
+  maxQueue: 40,
+  maxRetries: 2,
+  baseBackoffMs: 500,
+  timeoutMs: 6_500,
 } as const
 
 /** TTL cache server-side (ms). Data AODP jarang berubah < 60 detik. */
@@ -76,7 +84,6 @@ export const SCAN_COOLDOWN_MS = 10_000
 
 /**
  * Berat item (kg per unit) untuk menghitung biaya transport berbasis muatan.
- * Angka default mengikuti pola resource Albion; sesuaikan bila perlu.
  */
 export const ITEM_WEIGHT: Record<string, number> = {
   ORE: 1.5,
@@ -106,7 +113,7 @@ export const MOUNTS = {
 
 export type MountKey = keyof typeof MOUNTS
 
-/** Starter pack: item likuid & sering ada selisih harga antar kota. */
+/** Starter pack: item likuid yang sering memiliki selisih harga antar kota. */
 export const STARTER_ITEMS: string[] = [
   "T4_BAG", "T5_BAG", "T6_BAG",
   "T4_CAPE", "T5_CAPE", "T6_CAPE",
@@ -125,8 +132,12 @@ export function itemIconUrl(itemId: string, size = 64): string {
   return "https://render.albiononline.com/v1/item/" + encodeURIComponent(itemId) + ".png?size=" + size
 }
 
+function stripEnchantSuffix(itemId: string): string {
+  return itemId.replace(/@\d$/, "").replace(/_LEVEL\d$/, "")
+}
+
 export function itemWeight(itemId: string): number {
-  const base = itemId.replace(/^T\d_/, "").replace(/@\d$/, "")
+  const base = stripEnchantSuffix(itemId).replace(/^T\d_/, "")
   for (const [key, weight] of Object.entries(ITEM_WEIGHT)) {
     if (base === key || base.endsWith(key)) return weight
   }
@@ -134,19 +145,12 @@ export function itemWeight(itemId: string): number {
 }
 
 export function isBlackMarketEligible(itemId: string): boolean {
-  const clean = itemId.replace(/@\d$/, "")
+  const clean = stripEnchantSuffix(itemId)
+  if (clean.includes("_FISH") || clean.includes("_FILLET") || clean.includes("_MEAL_")) {
+    return false
+  }
   return !BLACK_MARKET_BLOCKED_SUFFIX.some((s) => clean.endsWith(s))
 }
-
-// =====================================================================
-// QUALITY vs ENCHANTMENT - dua hal yang BERBEDA
-// ---------------------------------------------------------------------
-// QUALITY   : mutu crafting sebuah item. Nilai API 1-5.
-//             Normal, Good, Outstanding, Excellent, Masterpiece.
-// ENCHANT   : tingkat enchant material/gear. Notasi in-game 0-4, ditulis
-//             sebagai sufiks ".1" s/d ".4" pada nama item, dan "@1"-"@4"
-//             pada item id. Enchant 0 = item polos tanpa sufiks.
-// =====================================================================
 
 /** Tingkat QUALITY sesuai kode API Albion (1-5). */
 export const QUALITY_LEVELS = [
@@ -165,7 +169,7 @@ export function qualityShort(quality: number): string {
   return QUALITY_LEVELS.find((q) => q.value === quality)?.short ?? `Q${quality}`
 }
 
-/** Tingkat ENCHANT sesuai notasi in-game (0-4), bukan 1-5. */
+/** Tingkat ENCHANT sesuai notasi in-game (0-4). */
 export const ENCHANT_LEVELS = [
   { value: 0, label: "0 (polos)", short: ".0" },
   { value: 1, label: "1", short: ".1" },
@@ -187,13 +191,29 @@ export function enchantLabel(level: number): string {
   return ENCHANT_LEVELS.find((e) => e.value === level)?.short ?? `.${level}`
 }
 
-/**
- * Pembulatan harga order agar tidak memakai angka ganjil yang mudah ditebak
- * lawan. Di bawah 1.000 dibiarkan apa adanya.
- */
+export function priceStep(price: number): number {
+  if (price < 1_000) return 1
+  if (price < 100_000) return 10
+  return 100
+}
+
+/** Pembulatan ke bawah mengikuti step harga agar tidak melewati batas maksimum. */
+export function floorPrice(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 0
+  const step = priceStep(price)
+  return Math.floor(price / step) * step
+}
+
+/** Pembulatan ke atas mengikuti step harga agar tidak jatuh di bawah titik impas. */
+export function ceilPrice(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 0
+  const step = priceStep(price)
+  return Math.ceil(price / step) * step
+}
+
+/** Pembulatan terdekat untuk tampilan umum. */
 export function tidyPrice(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return 0
-  if (price < 1_000) return Math.round(price)
-  if (price < 100_000) return Math.round(price / 10) * 10
-  return Math.round(price / 100) * 100
+  const step = priceStep(price)
+  return Math.round(price / step) * step
 }

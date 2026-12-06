@@ -1,10 +1,5 @@
 import { AODP_LIMITS } from "@/lib/constants"
 
-/**
- * Rate limiter sliding-window + concurrency gate untuk API publik AODP.
- * Instance-nya sengaja global (module scope) agar dipakai bersama semua request
- * pada satu proses server.
- */
 class RateLimiter {
   private minuteHits: number[] = []
   private fiveMinHits: number[] = []
@@ -15,6 +10,7 @@ class RateLimiter {
     private readonly concurrency: number,
     private readonly perMinute: number,
     private readonly perFiveMinutes: number,
+    private readonly maxQueue: number = 40,
   ) {}
 
   private prune(now: number) {
@@ -22,7 +18,6 @@ class RateLimiter {
     this.fiveMinHits = this.fiveMinHits.filter((t) => now - t < 300_000)
   }
 
-  /** Berapa ms harus menunggu sebelum boleh menembak request berikutnya. */
   private waitMs(now: number): number {
     this.prune(now)
     const waits: number[] = []
@@ -37,6 +32,9 @@ class RateLimiter {
 
   async acquire(): Promise<() => void> {
     if (this.active >= this.concurrency) {
+      if (this.queue.length >= this.maxQueue) {
+        throw new Error("Antrean kuota upstream penuh, beralih ke fallback")
+      }
       await new Promise<void>((resolve) => this.queue.push(resolve))
     }
     this.active++
@@ -61,7 +59,6 @@ class RateLimiter {
     }
   }
 
-  /** Status untuk ditampilkan di UI (badge "kuota API"). */
   snapshot() {
     this.prune(Date.now())
     return {
@@ -79,13 +76,19 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export const aodpLimiter = new RateLimiter(
-  AODP_LIMITS.concurrency,
-  AODP_LIMITS.perMinute,
-  AODP_LIMITS.perFiveMinutes,
-)
+const globalLimiterRef = globalThis as unknown as { __albionLimiter?: RateLimiter }
 
-/** Jalankan banyak task dengan batas konkurensi. */
+export const aodpLimiter: RateLimiter =
+  globalLimiterRef.__albionLimiter ??
+  new RateLimiter(
+    AODP_LIMITS.concurrency,
+    AODP_LIMITS.perMinute,
+    AODP_LIMITS.perFiveMinutes,
+    AODP_LIMITS.maxQueue,
+  )
+
+globalLimiterRef.__albionLimiter = aodpLimiter
+
 export async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,

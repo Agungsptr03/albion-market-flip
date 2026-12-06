@@ -46,10 +46,24 @@ describe("momentum — topic 7: trend classification", () => {
     expect(signals).toHaveLength(0)
   })
 
-  it("price change below threshold is skipped", () => {
-    // 2% change, well below default 8% minAbsChangePct
-    const row = makeRow([1000, 1000, 1000, 1000, 1020], [100, 100, 100, 100, 100])
-    const signals = analyzeTrends([row], { minAvgVolume: 5, minAbsChangePct: 8 })
-    expect(signals).toHaveLength(0)
+  it("regression: negative price change NEVER appears in hype list", () => {
+    // -6.9% price change with +200% volume spike - verdict must be normal or anjlok, never hype
+    const row = makeRow([1000, 1000, 1000, 1000, 931], [100, 100, 100, 100, 300])
+    const signals = analyzeTrends([row], { minAvgVolume: 5, minAbsChangePct: 5 })
+    // If a signal appears, it must NOT be hype-kuat or hype-tipis
+    for (const s of signals) {
+      expect(s.verdict).not.toBe("hype-kuat")
+      expect(s.verdict).not.toBe("hype-tipis")
+      expect(s.price_change_pct).toBeLessThan(0)
+    }
+    // Simulating the trending route hype filter: price_change_pct > 0 is required
+    const hypeFiltered = signals.filter(
+      (s) =>
+        s.hype_score > 0 &&
+        s.price_change_pct > 0 &&
+        s.verdict !== "normal" &&
+        s.verdict !== "anjlok",
+    )
+    expect(hypeFiltered).toHaveLength(0)
   })
 })

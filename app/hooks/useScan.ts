@@ -1,6 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import type { DataSource } from "@/lib/albion/client"
 import type { Opportunity } from "@/lib/domain/arbitrage"
 
 export type ScanParams = Record<string, string | number | boolean>
@@ -22,27 +23,23 @@ export type Diagnostics = {
   partial_errors: string[]
 }
 
-/**
- * Hook scan dengan cooldown, auto-refresh adaptif, dan pembatalan request.
- *
- * Perbaikan dibanding versi lama (setInterval polos):
- * - klik beruntun tidak menumpuk request (AbortController + cooldown)
- * - polling berhenti saat tab tidak terlihat, lanjut lagi saat kembali aktif
- * - interval melar otomatis kalau server sedang error (backoff)
- */
-export function useScan(params: ScanParams, refreshMs = 30_000) {
+export function useScan(params: ScanParams, refreshMs = 45_000) {
   const [rows, setRows] = useState<Opportunity[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
   const [cooldown, setCooldown] = useState(0)
   const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null)
+  const [dataSource, setDataSource] = useState<DataSource | null>(null)
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
   const cooldownUntil = useRef(0)
   const failStreak = useRef(0)
   const paramsRef = useRef(params)
   paramsRef.current = params
+
+  const autoReloadKey = `${params.region ?? ""}|${params.demo ?? ""}|${params.items ?? ""}|${params.qualities ?? ""}|${params.enchants ?? ""}`
 
   const load = useCallback(async (force = false) => {
     const now = Date.now()
@@ -72,6 +69,8 @@ export function useScan(params: ScanParams, refreshMs = 30_000) {
       setRows(json.opportunities as Opportunity[])
       setUpdatedAt(json.updated_at as string)
       setDiagnostics(json.diagnostics as Diagnostics)
+      setDataSource((json.data_source as DataSource) ?? "live")
+      setFallbackReason((json.fallback_reason as string | null) ?? null)
       failStreak.current = 0
 
       const cd = Number(json.next_scan_after_ms ?? 10_000)
@@ -86,7 +85,6 @@ export function useScan(params: ScanParams, refreshMs = 30_000) {
     }
   }, [])
 
-  // Hitung mundur cooldown untuk label tombol.
   useEffect(() => {
     if (cooldown <= 0) return
     const id = setInterval(() => {
@@ -97,23 +95,28 @@ export function useScan(params: ScanParams, refreshMs = 30_000) {
     return () => clearInterval(id)
   }, [cooldown])
 
-  // Auto refresh: berhenti saat tab disembunyikan, backoff saat error beruntun.
+  useEffect(() => {
+    const debounce = setTimeout(() => {
+      void load(true)
+    }, 180)
+    return () => clearTimeout(debounce)
+  }, [autoReloadKey, load])
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
 
     const tick = () => {
       const delay = refreshMs * 2 ** failStreak.current
       timer = setTimeout(async () => {
-        if (document.visibilityState === "visible") await load()
+        if (document.visibilityState === "visible") await load(false)
         tick()
       }, delay)
     }
 
-    void load(true)
     tick()
 
     const onVisible = () => {
-      if (document.visibilityState === "visible") void load()
+      if (document.visibilityState === "visible") void load(false)
     }
     document.addEventListener("visibilitychange", onVisible)
 
@@ -130,6 +133,8 @@ export function useScan(params: ScanParams, refreshMs = 30_000) {
     error,
     updatedAt,
     diagnostics,
+    dataSource,
+    fallbackReason,
     cooldownMs: cooldown,
     canScan: cooldown <= 0 && !loading,
     scan: () => load(true),
